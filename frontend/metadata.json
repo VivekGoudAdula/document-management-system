@@ -1,0 +1,6 @@
+{
+  "name": "Ultrion DMS",
+  "description": "Enterprise AI-powered Document Management System for high-scale operational document operations, compliance, and legal intelligence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["Document Intelligence", "AI Semantic Search", "Automated Workflows", "Enterprise Compliance"]
+}
