@@ -1,37 +1,86 @@
-from __future__ import annotations
+from datetime import datetime, timezone
 
 from fastapi import HTTPException, status
+from motor.motor_asyncio import AsyncIOMotorDatabase
 
-from app.core.security import create_access_token, hash_password, verify_password
-from app.models.user import User
+from app.core.permissions import permissions_for_role
+from app.core.security import create_access_token, verify_password
+from app.models.user_model import normalize_role, serialize_user
+from app.schemas.auth_schema import LoginRequest
 
 
 class AuthService:
-    async def signup(self, *, full_name: str, email: str, password: str, role: str):
-        existing = await User.find_one(User.email == email)
-        if existing:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already registered")
+    def __init__(self, db: AsyncIOMotorDatabase):
+        self.users = db["users"]
 
-        user = User(
-            full_name=full_name,
-            email=email,
-            password_hash=hash_password(password),
-            role=role,  # type: ignore[arg-type]
+    async def login(self, payload: LoginRequest, *, client_ip: str | None = None) -> dict:
+        from app.services.audit_logger import create_audit_log
+
+        email = payload.email.lower().strip()
+        user = await self.users.find_one({"email": email})
+
+        if user is None or not verify_password(payload.password, user["hashed_password"]):
+            await create_audit_log(
+                self.users.database,
+                event_type="user_login",
+                entity_type="user",
+                entity_id=None,
+                transaction_id=None,
+                user=None,
+                metadata={"email": email, "ip_address": client_ip},
+                status="failed",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid credentials",
+            )
+
+        if not user.get("is_active", True):
+            await create_audit_log(
+                self.users.database,
+                event_type="user_login",
+                entity_type="user",
+                entity_id=str(user["_id"]),
+                transaction_id=None,
+                user=serialize_user(user),
+                metadata={"ip_address": client_ip},
+                status="failed",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Account is disabled",
+            )
+
+        now = datetime.now(timezone.utc)
+        await self.users.update_one({"_id": user["_id"]}, {"$set": {"last_login_at": now, "updated_at": now}})
+        user = await self.users.find_one({"_id": user["_id"]})
+
+        role = normalize_role(user.get("role"))
+        perms = permissions_for_role(role)
+        token = create_access_token(
+            {
+                "user_id": str(user["_id"]),
+                "email": user["email"],
+                "role": role,
+            }
         )
-        await user.insert()
 
-        token, _ttl = create_access_token(subject=str(user.id), role=user.role)
-        return token, user
+        public = serialize_user(user)
+        public["permissions"] = perms
 
-    async def login(self, *, email: str, password: str):
-        user = await User.find_one(User.email == email)
-        if not user or not verify_password(password, user.password_hash):
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+        await create_audit_log(
+            self.users.database,
+            event_type="user_login",
+            entity_type="user",
+            entity_id=str(user["_id"]),
+            transaction_id=None,
+            user=public,
+            metadata={"ip_address": client_ip},
+            status="success",
+        )
 
-        token, _ttl = create_access_token(subject=str(user.id), role=user.role)
-        return token, user
-
-
-def get_auth_service() -> AuthService:
-    return AuthService()
-
+        return {
+            "success": True,
+            "token": token,
+            "user": public,
+        }

@@ -1,50 +1,34 @@
-from __future__ import annotations
+"""Role → permission strings for JWT and authorization hints (two-role enterprise model)."""
 
-from enum import StrEnum
+from typing import FrozenSet
 
-
-class RoleName(StrEnum):
-    SUPER_ADMIN = "super_admin"
-    ADMIN = "admin"
-    MANAGER = "manager"
-    REVIEWER = "reviewer"
-    VIEWER = "viewer"
-    GUEST = "guest"
-
-
-class Permission(StrEnum):
-    UPLOAD = "upload"
-    READ = "read"
-    EDIT = "edit"
-    APPROVE = "approve"
-    DELETE = "delete"
-    EXPORT = "export"
-    MANAGE_USERS = "manage_users"
-    MANAGE_WORKFLOWS = "manage_workflows"
-
-
-ROLE_PERMISSIONS: dict[RoleName, set[Permission]] = {
-    RoleName.SUPER_ADMIN: set(Permission),
-    RoleName.ADMIN: {
-        Permission.UPLOAD,
-        Permission.READ,
-        Permission.EDIT,
-        Permission.APPROVE,
-        Permission.DELETE,
-        Permission.EXPORT,
-        Permission.MANAGE_USERS,
-        Permission.MANAGE_WORKFLOWS,
-    },
-    RoleName.MANAGER: {
-        Permission.UPLOAD,
-        Permission.READ,
-        Permission.EDIT,
-        Permission.APPROVE,
-        Permission.EXPORT,
-        Permission.MANAGE_WORKFLOWS,
-    },
-    RoleName.REVIEWER: {Permission.READ, Permission.APPROVE},
-    RoleName.VIEWER: {Permission.READ, Permission.EXPORT},
-    RoleName.GUEST: {Permission.READ},
+ROLE_PERMISSIONS: dict[str, FrozenSet[str]] = {
+    "admin": frozenset(
+        {
+            "users:manage",
+            "users:read",
+            "procurement:all",
+            "documents:all",
+            "workflows:configure",
+            "retention:manage",
+            "audit:read",
+            "analytics:system",
+            "settings:system",
+            "companies:manage",
+        }
+    ),
+    "employee": frozenset(
+        {
+            "procurement:assigned",
+            "documents:assigned",
+            "workflows:participate",
+            "ai:search",
+            "profile:self",
+        }
+    ),
 }
 
+
+def permissions_for_role(role: str) -> list[str]:
+    r = role if role in ROLE_PERMISSIONS else "employee"
+    return sorted(ROLE_PERMISSIONS.get(r, frozenset()))

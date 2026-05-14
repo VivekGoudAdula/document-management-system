@@ -14,11 +14,10 @@ import {
 import { motion } from 'motion/react';
 
 interface LandingPageProps {
-  onGetStarted: () => void;
   onLogin: () => void;
 }
 
-export default function LandingPage({ onGetStarted, onLogin }: LandingPageProps) {
+export default function LandingPage({ onLogin }: LandingPageProps) {
   const fadeInUp = {
     initial: { opacity: 0, y: 20 },
     animate: { opacity: 1, y: 0 },
@@ -30,12 +29,29 @@ export default function LandingPage({ onGetStarted, onLogin }: LandingPageProps)
       {/* Header */}
       <header className="fixed top-0 w-full z-50 bg-white/80 backdrop-blur-md border-b border-ultrion-border">
         <div className="max-w-7xl mx-auto px-6 h-[72px] flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 bg-ultrion-navy rounded-lg flex items-center justify-center text-white">
-              <Hexagon className="fill-white" size={18} />
+          <a href="#" className="flex items-center gap-2.5 group">
+            <div className="relative w-9 h-9 bg-ultrion-navy rounded-lg flex items-center justify-center overflow-hidden shadow-lg shadow-ultrion-navy/20 transition-transform group-hover:scale-105">
+              <div className="absolute inset-0 bg-gradient-to-br from-white/5 via-transparent to-ultrion-accent/40" />
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                xmlns="http://www.w3.org/2000/svg"
+                className="relative w-5 h-5"
+                aria-hidden="true"
+              >
+                <path
+                  d="M6 5V13C6 16.3137 8.68629 19 12 19C15.3137 19 18 16.3137 18 13V5"
+                  stroke="white"
+                  strokeWidth="2.5"
+                  strokeLinecap="round"
+                />
+                <circle cx="18" cy="5" r="2" fill="#3563FF" />
+              </svg>
             </div>
-            <span className="font-bold tracking-tight text-xl">ULTRION</span>
-          </div>
+            <span className="font-bold tracking-tight text-xl text-ultrion-text-primary">
+              ULTRION<span className="text-ultrion-accent">.</span>
+            </span>
+          </a>
           
           <nav className="hidden md:flex items-center gap-8 text-sm font-medium text-ultrion-text-secondary">
             <a href="#" className="hover:text-ultrion-accent transition-colors">Platform</a>
@@ -45,17 +61,12 @@ export default function LandingPage({ onGetStarted, onLogin }: LandingPageProps)
           </nav>
 
           <div className="flex items-center gap-4">
-            <button 
+            <button
+              type="button"
               onClick={onLogin}
-              className="px-5 py-2 text-sm font-semibold hover:text-ultrion-accent transition-colors"
+              className="px-5 py-2.5 bg-ultrion-navy text-white text-sm font-bold rounded-xl hover:bg-ultrion-accent transition-colors"
             >
-              Sign In
-            </button>
-            <button 
-              onClick={onGetStarted}
-              className="px-5 py-2.5 bg-ultrion-navy text-white text-sm font-bold rounded-xl hover:bg-ultrion-accent transition-all shadow-lg shadow-ultrion-navy/10 active:scale-95"
-            >
-              Request Demo
+              Employee sign in
             </button>
           </div>
         </div>
@@ -93,17 +104,17 @@ export default function LandingPage({ onGetStarted, onLogin }: LandingPageProps)
             transition={{ delay: 0.3 }}
             className="flex flex-col sm:flex-row items-center justify-center gap-4"
           >
-            <button 
-              onClick={onGetStarted}
-              className="w-full sm:w-auto px-8 py-4 bg-ultrion-navy text-white rounded-2xl font-bold flex items-center justify-center gap-3 shadow-xl hover:bg-ultrion-accent transition-all active:scale-95 group"
+            <button
+              type="button"
+              onClick={onLogin}
+              className="w-full sm:w-auto px-8 py-4 bg-ultrion-navy text-white rounded-2xl font-bold flex items-center justify-center gap-3 hover:bg-ultrion-accent transition-colors"
             >
-              Start Free Trial
-              <ArrowRight size={20} className="group-hover:translate-x-1 transition-transform" />
+              Sign in to workspace
+              <ArrowRight size={20} />
             </button>
-            <button className="w-full sm:w-auto px-8 py-4 bg-white border border-ultrion-border text-ultrion-text-primary rounded-2xl font-bold flex items-center justify-center gap-3 hover:bg-ultrion-bg transition-all">
-              <Zap size={20} className="text-ultrion-accent fill-current" />
-              Watch Platform Overview
-            </button>
+            <p className="w-full sm:w-auto px-4 py-3 text-sm text-ultrion-text-muted text-center sm:text-left">
+              Access is provisioned by your administrator. Public registration is disabled.
+            </p>
           </motion.div>
 
           {/* Feature Video/UI Preview Placeholder */}
@@ -205,11 +216,12 @@ export default function LandingPage({ onGetStarted, onLogin }: LandingPageProps)
                     </div>
                   ))}
                </div>
-               <button 
-                 onClick={onGetStarted}
-                 className="w-full py-4 bg-white text-ultrion-navy rounded-2xl font-bold hover:bg-ultrion-accent hover:text-white transition-all shadow-xl"
+               <button
+                 type="button"
+                 onClick={onLogin}
+                 className="w-full py-4 bg-white text-ultrion-navy rounded-2xl font-bold hover:bg-ultrion-accent hover:text-white transition-colors"
                >
-                  Connect with Sales
+                  Go to secure sign-in
                </button>
             </div>
          </div>

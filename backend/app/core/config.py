@@ -1,40 +1,65 @@
-from __future__ import annotations
+from functools import cached_property, lru_cache
+from pathlib import Path
+from typing import List
 
-from functools import lru_cache
-from typing import Literal
-
-from pydantic import AnyUrl, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 class Settings(BaseSettings):
+    """Application configuration loaded from environment variables."""
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
-        extra="ignore",
         case_sensitive=False,
+        extra="ignore",
     )
 
-    # App
-    APP_NAME: str = "Ultrion DMS"
-    ENV: Literal["local", "dev", "staging", "prod"] = "local"
-    API_V1_PREFIX: str = "/api/v1"
-    ALLOWED_ORIGINS: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
-    UPLOAD_DIR: str = "app/uploads"
-    MAX_UPLOAD_MB: int = 25
+    MONGO_URL: str = "mongodb://localhost:27017"
+    DATABASE_NAME: str = "ultrion_dms"
 
-    # Security / JWT
-    JWT_ACCESS_TOKEN_TTL_SECONDS: int = 15 * 60
-    JWT_SECRET_KEY: str = Field(default="change-me", description="Set in .env for prod.")
-    JWT_ALGORITHM: Literal["HS256"] = "HS256"
-    PASSWORD_BCRYPT_ROUNDS: int = 12
+    JWT_SECRET: str = "ultrion_super_secret_key"
+    JWT_ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 10080  # 7 days
 
-    # Mongo
-    MONGODB_URI: AnyUrl = "mongodb://localhost:27017"
-    MONGODB_DB: str = "ultrion_dms"
+    UPLOAD_DIR: str = "uploads"
+    MAX_UPLOAD_BYTES: int = 25 * 1024 * 1024  # 25MB
+
+    # Optional demo governance records (set AUDIT_RETENTION_SEED=true in .env)
+    AUDIT_RETENTION_SEED: bool = False
+
+    # Stored as a comma-separated string in the env to keep pydantic-settings
+    # parsing simple. Use `cors_origins` to get the list form.
+    CORS_ORIGINS: str = (
+        "http://localhost:3000,http://127.0.0.1:3000,"
+        "http://localhost:5173,http://127.0.0.1:5173"
+    )
+
+    @cached_property
+    def cors_origins(self) -> List[str]:
+        parsed = [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+        if parsed:
+            return parsed
+        # Misconfigured .env (empty CORS_ORIGINS) would block browsers entirely.
+        return [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ]
+
+    @cached_property
+    def upload_root(self) -> Path:
+        path = BACKEND_ROOT / self.UPLOAD_DIR
+        path.mkdir(parents=True, exist_ok=True)
+        return path.resolve()
 
 
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
 
+
+settings = get_settings()

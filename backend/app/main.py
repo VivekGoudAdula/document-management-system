@@ -1,60 +1,89 @@
-from __future__ import annotations
-
 from contextlib import asynccontextmanager
-from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse
 
-from app.core.config import get_settings
+from app.core.config import settings
 from app.core.database import close_mongo_connection, connect_to_mongo
-from app.core.logging import configure_logging
+from app.routes import (
+    admin_routes,
+    audit_routes,
+    auth_routes,
+    dms_admin_routes,
+    dms_repository_routes,
+    document_routes,
+    employee_routes,
+    procurement_routes,
+    retention_routes,
+    transaction_routes,
+    workflow_routes,
+)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):  # noqa: ARG001
-    settings = get_settings()
-    configure_logging(settings.ENV)
+async def lifespan(app: FastAPI):
     await connect_to_mongo()
     yield
     await close_mongo_connection()
 
 
-def create_app() -> FastAPI:
-    settings = get_settings()
-    app = FastAPI(
-        title=settings.APP_NAME,
-        version="1.0.0",
-        lifespan=lifespan,
-        openapi_url=f"{settings.API_V1_PREFIX}/openapi.json",
-        docs_url=f"{settings.API_V1_PREFIX}/docs",
-        redoc_url=f"{settings.API_V1_PREFIX}/redoc",
+app = FastAPI(
+    title="Ultrion DMS API",
+    description="Enterprise AI Document Management System — Auth service.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _cors_headers_for_request(request: Request) -> dict[str, str]:
+    origin = request.headers.get("origin")
+    if origin and origin in settings.cors_origins:
+        return {
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+        }
+    return {}
+
+
+# Normalize every HTTPException into the {success, message} shape used across the API.
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+    detail = exc.detail if isinstance(exc.detail, str) else "Request failed"
+    headers = {**_cors_headers_for_request(request), **dict(exc.headers or {})}
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"success": False, "message": detail},
+        headers=headers,
     )
 
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=settings.ALLOWED_ORIGINS,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
 
-    # API routes (simple MVP)
-    from app.api.v1.auth import router as auth_router  # noqa: WPS433
-    from app.api.v1.documents import router as documents_router  # noqa: WPS433
-    from app.api.v1.users import router as users_router  # noqa: WPS433
-
-    app.include_router(auth_router, prefix=settings.API_V1_PREFIX)
-    app.include_router(documents_router, prefix=settings.API_V1_PREFIX)
-    app.include_router(users_router, prefix=settings.API_V1_PREFIX)
-
-    # Static uploads for preview: /uploads/<filename>
-    upload_dir = Path(settings.UPLOAD_DIR)
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    app.mount("/uploads", StaticFiles(directory=str(upload_dir)), name="uploads")
-    return app
+@app.get("/", tags=["Health"])
+async def root():
+    return {"success": True, "message": "Ultrion DMS API is running", "version": "1.0.0"}
 
 
-app = create_app()
+@app.get("/api/health", tags=["Health"])
+async def health():
+    return {"success": True, "status": "ok"}
 
+
+app.include_router(auth_routes.router)
+app.include_router(admin_routes.router)
+app.include_router(transaction_routes.router)
+app.include_router(document_routes.router)
+app.include_router(dms_admin_routes.router)
+app.include_router(dms_repository_routes.router)
+app.include_router(procurement_routes.router)
+app.include_router(workflow_routes.router)
+app.include_router(audit_routes.router)
+app.include_router(retention_routes.router)
+app.include_router(employee_routes.router)

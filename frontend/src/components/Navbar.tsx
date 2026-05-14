@@ -1,11 +1,16 @@
 import React from 'react';
-import { Search, Bell, Sparkles, Command } from 'lucide-react';
+import { Search, Bell, Sparkles, Command, LogOut } from 'lucide-react';
+import type { AuthUser } from '../services/authService';
 
 interface NavbarProps {
   onLogout?: () => void;
+  user?: AuthUser | null;
 }
 
-export default function Navbar({ onLogout }: NavbarProps) {
+export default function Navbar({ onLogout, user }: NavbarProps) {
+  const displayName = user?.full_name?.split(' ')[0] ?? 'Guest';
+  const initial = (user?.full_name?.charAt(0) ?? 'G').toUpperCase();
+  const role = (user?.role ?? 'guest').replace(/_/g, ' ');
   return (
     <header className="h-[72px] bg-white border-b border-ultrion-border flex items-center justify-between px-8 shrink-0">
       <div className="flex items-center flex-1 max-w-2xl">
@@ -35,17 +40,29 @@ export default function Navbar({ onLogout }: NavbarProps) {
           <span className="absolute top-2.5 right-2.5 w-2 h-2 bg-red-500 rounded-full border-2 border-white" />
         </button>
 
-        <div 
-          onClick={onLogout}
-          className="flex items-center gap-3 pl-2 cursor-pointer hover:opacity-80 transition-opacity"
-        >
-          <div className="text-right">
-            <p className="text-xs font-bold text-ultrion-text-primary">Global Ops</p>
-            <p className="text-[10px] text-ultrion-text-muted font-medium">Compliance Workspace</p>
+        <div className="flex items-center gap-2 pl-2">
+          <div className="flex items-center gap-3 select-none">
+            <div className="text-right">
+              <p className="text-xs font-bold text-ultrion-text-primary">{displayName}</p>
+              <p className="text-[10px] text-ultrion-text-muted font-medium uppercase tracking-wider">{role}</p>
+            </div>
+            <div
+              className="w-10 h-10 rounded-xl bg-ultrion-accent/10 border border-ultrion-accent/20 flex items-center justify-center text-ultrion-accent font-bold"
+              aria-hidden
+            >
+              {initial}
+            </div>
           </div>
-          <div className="w-10 h-10 rounded-xl bg-ultrion-accent/10 border border-ultrion-accent/20 flex items-center justify-center text-ultrion-accent font-bold">
-            G
-          </div>
+          {onLogout ? (
+            <button
+              type="button"
+              onClick={onLogout}
+              title="Sign out"
+              className="ml-1 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-ultrion-border text-ultrion-text-secondary transition-colors hover:border-ultrion-accent hover:bg-ultrion-bg hover:text-ultrion-accent"
+            >
+              <LogOut size={18} />
+            </button>
+          ) : null}
         </div>
       </div>
     </header>
