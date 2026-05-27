@@ -16,9 +16,14 @@ export interface AdminUserRow {
   role: string;
   company_id?: string | null;
   department?: string;
+  department_id?: string | null;
   designation?: string;
   is_active?: boolean;
   created_at?: string;
+  access_scope?: 'department' | 'custom' | 'company';
+  allowed_department_ids?: string[];
+  can_view_all_company_documents?: boolean;
+  can_manage_all_company_documents?: boolean;
 }
 
 export interface AnalyticsOverview {
@@ -67,8 +72,13 @@ export const adminService = {
     password: string;
     role: string;
     department?: string;
+    department_id?: string;
     designation?: string;
     company_id?: string | null;
+    access_scope?: string;
+    allowed_department_ids?: string[];
+    can_view_all_company_documents?: boolean;
+    can_manage_all_company_documents?: boolean;
   }) {
     const { data } = await api.post<{ success: boolean; user: AdminUserRow }>('/admin/users', body);
     return data;
@@ -76,7 +86,18 @@ export const adminService = {
 
   async updateUser(
     id: string,
-    body: { full_name?: string; department?: string; designation?: string; role?: string; company_id?: string | null },
+    body: {
+      full_name?: string;
+      department?: string;
+      department_id?: string;
+      designation?: string;
+      role?: string;
+      company_id?: string | null;
+      access_scope?: string;
+      allowed_department_ids?: string[];
+      can_view_all_company_documents?: boolean;
+      can_manage_all_company_documents?: boolean;
+    },
   ) {
     const { data } = await api.put<{ success: boolean; user: AdminUserRow }>(`/admin/users/${id}`, body);
     return data;
@@ -91,6 +112,11 @@ export const adminService = {
     const { data } = await api.put<{ success: boolean; message?: string }>(`/admin/users/${id}/reset-password`, {
       new_password,
     });
+    return data;
+  },
+
+  async deleteUser(id: string) {
+    const { data } = await api.delete<{ success: boolean; message?: string }>(`/admin/users/${id}`);
     return data;
   },
 };

@@ -1,5 +1,13 @@
 import { api } from '../lib/axios';
 
+export interface WorkflowLevel {
+  level_order: number;
+  stage_name: string;
+  approver_user_id: string;
+  approver_role: string;
+  assignee_name?: string;
+}
+
 export interface WorkflowStage {
   stage_order: number;
   stage_name: string;
@@ -19,12 +27,23 @@ export interface ApproverDirectoryUser {
 export interface WorkflowTemplate {
   id: string;
   name: string;
+  workflow_name?: string;
   description: string;
   is_active: boolean;
   stages: WorkflowStage[];
+  levels?: WorkflowLevel[];
+  company_id?: string | null;
+  department_id?: string | null;
+  document_type_id?: string | null;
+  template_kind?: string;
   created_by?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
+}
+
+export interface ApproverDepartmentGroup {
+  department: string;
+  users: ApproverDirectoryUser[];
 }
 
 export interface WorkflowTask {
@@ -104,19 +123,41 @@ export const workflowService = {
     return data;
   },
 
-  async getApproverDirectory(companyId?: string) {
+  async getApproverDirectory(companyId?: string, departmentId?: string) {
     const { data } = await api.get<{
       success: boolean;
+      departments?: ApproverDepartmentGroup[];
       employees: ApproverDirectoryUser[];
       administrators: ApproverDirectoryUser[];
-    }>('/workflows/approver-directory', { params: { company_id: companyId || undefined } });
+    }>('/workflows/approver-directory', {
+      params: {
+        company_id: companyId || undefined,
+        department_id: departmentId || undefined,
+      },
+    });
     return data;
   },
 
-  async getTemplates(activeOnly = false) {
+  approverDirectory(companyId: string, departmentId?: string) {
+    return this.getApproverDirectory(companyId, departmentId);
+  },
+
+  async getTemplates(activeOnly = false, documentTypeOnly = false) {
     const { data } = await api.get<{ success: boolean; items: WorkflowTemplate[] }>('/workflows/templates', {
-      params: { active_only: activeOnly },
+      params: { active_only: activeOnly, document_type_only: documentTypeOnly },
     });
+    return data;
+  },
+
+  async createDmsTemplate(body: {
+    company_id?: string;
+    department_id: string;
+    document_type_id?: string;
+    workflow_name: string;
+    description?: string;
+    levels: WorkflowLevel[];
+  }) {
+    const { data } = await api.post<{ success: boolean; template: WorkflowTemplate }>('/workflows/templates/dms', body);
     return data;
   },
 

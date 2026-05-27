@@ -16,7 +16,7 @@ from app.schemas.procurement_schema import (
     UploadProcurementDocumentResponse,
 )
 from app.services.procurement_service import ProcurementService
-from app.services.audit_logger import create_audit_log
+from app.services.audit_service import AuditService
 
 router = APIRouter(prefix="/api/procurement", tags=["Procurement"])
 
@@ -114,18 +114,23 @@ async def preview_procurement_document(
     user = serialize_user(current_user)
     doc, path = await _service().get_raw_document(document_id, user)
     ip = request.client.host if request.client else None
-    await create_audit_log(
+    await AuditService.log_event(
         get_database(),
-        event_type="document_preview",
+        event_type="document_previewed",
+        performed_by=user,
+        document_id=document_id,
         entity_type="procurement_document",
         entity_id=document_id,
         transaction_id=str(doc["transaction_ref"]),
-        user=user,
-        metadata={
-            "document_name": doc.get("original_name"),
-            "document_type": doc.get("document_type"),
-            "ip_address": ip,
+        target_entity={
+            "entity_type": "document",
+            "entity_id": document_id,
+            "entity_name": doc.get("original_name"),
         },
+        metadata={"document_name": doc.get("original_name"), "document_type": doc.get("document_type")},
+        message="Document previewed",
+        client_ip=ip,
+        user_agent=request.headers.get("user-agent"),
     )
     return FileResponse(
         path,

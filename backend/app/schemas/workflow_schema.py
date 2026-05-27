@@ -13,6 +13,22 @@ class WorkflowStageIn(BaseModel):
     )
 
 
+class WorkflowLevelIn(BaseModel):
+    level_order: int = Field(..., ge=1)
+    stage_name: str = Field(..., min_length=1, max_length=120)
+    approver_user_id: str = Field(..., min_length=1)
+    approver_role: str = Field(default="employee", max_length=64)
+
+
+class DmsWorkflowTemplateCreateRequest(BaseModel):
+    company_id: str | None = None
+    department_id: str
+    document_type_id: str | None = None
+    workflow_name: str = Field(..., min_length=1, max_length=200)
+    description: str = Field(default="", max_length=2000)
+    levels: list[WorkflowLevelIn] = Field(..., min_length=1)
+
+
 class WorkflowTemplateCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     description: str = Field("", max_length=2000)

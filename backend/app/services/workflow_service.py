@@ -13,7 +13,11 @@ from fastapi import HTTPException, status
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.models.user_model import normalize_role
+from app.core.tenancy import apply_company_scope, user_company_oid, user_role
+from app.models.user_model import EnterpriseRole
 from app.models.workflow_model import (
+    APPROVER_ROLES,
+    build_dms_workflow_template_doc,
     build_notification_doc,
     build_workflow_instance_doc,
     build_workflow_task_doc,
@@ -21,8 +25,11 @@ from app.models.workflow_model import (
     serialize_workflow_instance,
     serialize_workflow_task,
     serialize_workflow_template,
+    template_stages,
 )
+from app.core.audit_constants import dms_workflow_transaction_id
 from app.services.audit_logger import create_audit_log
+from app.services.audit_service import AuditService
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +49,46 @@ def _is_dms_workflow_tid(tid: str | None) -> bool:
     return isinstance(tid, str) and tid.startswith("dms:")
 
 
+_EPOCH = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _dt_sort_key(doc: dict[str, Any], field: str) -> datetime:
+    v = doc.get(field)
+    if isinstance(v, datetime):
+        return v if v.tzinfo else v.replace(tzinfo=timezone.utc)
+    return _EPOCH
+
+
+async def _fetch_sorted(
+    collection: Any,
+    match: dict[str, Any],
+    *,
+    sort_field: str,
+    descending: bool = True,
+    limit: int = 500,
+    skip: int = 0,
+) -> list[dict[str, Any]]:
+    """Load documents and sort in-process (Azure Cosmos DB for MongoDB often excludes datetime from indexes)."""
+    rows: list[dict[str, Any]] = []
+    cap = min(limit + skip, 2000) if skip else min(limit, 2000)
+    async for doc in collection.find(match).limit(cap):
+        rows.append(doc)
+    rows.sort(key=lambda d: _dt_sort_key(d, sort_field), reverse=descending)
+    if skip:
+        rows = rows[skip:]
+    return rows[:limit]
+
+
+async def _latest_one(
+    collection: Any,
+    match: dict[str, Any],
+    *,
+    sort_field: str = "created_at",
+) -> dict[str, Any] | None:
+    rows = await _fetch_sorted(collection, match, sort_field=sort_field, descending=True, limit=1)
+    return rows[0] if rows else None
+
+
 class WorkflowService:
     def __init__(self, db: AsyncIOMotorDatabase):
         self.db = db
@@ -53,6 +100,56 @@ class WorkflowService:
         self.proc_tx = db["procurement_transactions"]
         self.proc_audit = db["procurement_audit_log"]
         self.dms_docs = db["documents"]
+        self.departments = db["departments"]
+        self.types = db["document_types"]
+
+    def _template_stages(self, tpl: dict[str, Any]) -> list[dict[str, Any]]:
+        return template_stages(tpl)
+
+    async def _governance_workflow_log(
+        self,
+        *,
+        is_dms: bool,
+        legacy_event: str,
+        document_event: str,
+        user: dict,
+        transaction_id: str,
+        entity_id: str,
+        metadata: dict[str, Any] | None = None,
+        document_oid: ObjectId | None = None,
+    ) -> None:
+        meta = dict(metadata or {})
+        if is_dms and document_oid is not None:
+            doc_row = await self.dms_docs.find_one({"_id": document_oid})
+            doc_id = str(document_oid)
+            await AuditService.log_event(
+                self.db,
+                event_type=document_event,
+                performed_by=user,
+                company_id=(doc_row or {}).get("company_id"),
+                department_id=(doc_row or {}).get("department_id"),
+                document_id=doc_id,
+                document_type_id=str((doc_row or {}).get("document_type_id") or ""),
+                entity_type="workflow_instance",
+                entity_id=entity_id,
+                transaction_id=transaction_id or dms_workflow_transaction_id(doc_id),
+                target_entity={
+                    "entity_type": "document",
+                    "entity_id": doc_id,
+                    "entity_name": (doc_row or {}).get("title") or (doc_row or {}).get("original_name"),
+                },
+                metadata=meta,
+            )
+        else:
+            await create_audit_log(
+                self.db,
+                event_type=legacy_event,
+                entity_type="workflow_instance",
+                entity_id=entity_id,
+                transaction_id=transaction_id,
+                user=user,
+                metadata=meta,
+            )
 
     async def _proc_audit(
         self,
@@ -116,7 +213,7 @@ class WorkflowService:
             return cb if isinstance(cb, ObjectId) else ObjectId(str(cb))
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No employee assignee available for this procurement transaction",
+            detail="No approver configured for this workflow stage",
         )
 
     async def _push_event(self, instance_id: ObjectId, event: dict[str, Any]) -> None:
@@ -200,49 +297,143 @@ class WorkflowService:
         fresh = await self.templates.find_one({"_id": tid})
         return serialize_workflow_template(fresh)
 
-    async def list_approver_directory(self, *, company_id: str | None, admin: dict) -> dict[str, Any]:
-        if admin.get("role") != "admin":
+    async def list_approver_directory(
+        self,
+        *,
+        company_id: str | None,
+        department_id: str | None = None,
+        admin: dict,
+    ) -> dict[str, Any]:
+        role = user_role(admin)
+        if role not in (
+            EnterpriseRole.SUPER_ADMIN.value,
+            EnterpriseRole.COMPANY_ADMIN.value,
+        ):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator only")
 
-        def row(u: dict) -> dict[str, Any]:
-            cid = u.get("company_id")
-            return {
+        scoped_cid = user_company_oid(admin)
+        if company_id and str(company_id).strip():
+            scoped_cid = _oid(company_id.strip(), label="company_id")
+        elif scoped_cid is None and role != EnterpriseRole.SUPER_ADMIN.value:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Company context required")
+
+        match: dict[str, Any] = {"is_active": True}
+        if scoped_cid:
+            match["company_id"] = scoped_cid
+        match["role"] = {
+            "$in": [
+                EnterpriseRole.EMPLOYEE.value,
+                EnterpriseRole.DEPARTMENT_POC.value,
+                EnterpriseRole.COMPANY_ADMIN.value,
+            ]
+        }
+
+        dept_oid: ObjectId | None = None
+        if department_id and str(department_id).strip():
+            dept_oid = _oid(str(department_id).strip(), label="department_id")
+            if scoped_cid:
+                dept_row = await self.departments.find_one({"_id": dept_oid, "company_id": scoped_cid})
+                if dept_row is None:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Department not found")
+            match["department_id"] = dept_oid
+
+        dept_names: dict[str, str] = {}
+        if scoped_cid:
+            dept_q: dict[str, Any] = {"company_id": scoped_cid}
+            if dept_oid is not None:
+                dept_q["_id"] = dept_oid
+            async for d in self.departments.find(dept_q):
+                dept_names[str(d["_id"])] = d.get("name") or "Department"
+
+        groups: dict[str, list[dict[str, Any]]] = {}
+        async for u in self.users.find(match).limit(500):
+            did = u.get("department_id")
+            dept_key = str(did) if did is not None else "_unassigned"
+            dept_label = dept_names.get(dept_key) or (u.get("department") or "").strip() or "Unassigned"
+            nr = normalize_role(u.get("role"))
+            entry = {
                 "id": str(u["_id"]),
                 "full_name": (u.get("full_name") or "").strip(),
                 "email": u.get("email") or "",
-                "role": normalize_role(u.get("role")),
-                "company_id": str(cid) if cid is not None else None,
+                "role": nr,
+                "department": dept_label,
+                "department_id": str(did) if did is not None else None,
             }
+            groups.setdefault(dept_label, []).append(entry)
 
-        emp_base: dict[str, Any] = {"is_active": True, "role": "employee"}
-        adm_base: dict[str, Any] = {"is_active": True, "role": "admin"}
-        if company_id and str(company_id).strip():
-            cid = _oid(company_id.strip(), label="company_id")
-            emp_match: dict[str, Any] = {"$and": [emp_base, {"company_id": cid}]}
-            adm_match: dict[str, Any] = {"$and": [adm_base, {"company_id": cid}]}
-        else:
-            emp_match = emp_base
-            adm_match = adm_base
+        departments_out = []
+        for label in sorted(groups.keys(), key=lambda x: x.lower()):
+            users_sorted = sorted(groups[label], key=lambda r: (r.get("full_name") or "").lower())
+            departments_out.append({"department": label, "users": users_sorted})
 
-        # Cosmos DB: sort on unindexed paths returns 400 "order-by item is excluded".
-        employees: list[dict[str, Any]] = []
-        async for u in self.users.find(emp_match).limit(500):
-            employees.append(row(u))
-        employees.sort(key=lambda r: (r.get("full_name") or "").lower())
+        flat: list[dict[str, Any]] = []
+        for g in departments_out:
+            flat.extend(g["users"])
 
-        administrators: list[dict[str, Any]] = []
-        async for u in self.users.find(adm_match).limit(100):
-            administrators.append(row(u))
-        administrators.sort(key=lambda r: (r.get("full_name") or "").lower())
-        return {"employees": employees, "administrators": administrators}
+        return {"departments": departments_out, "employees": flat, "administrators": []}
 
-    async def list_templates(self, *, active_only: bool = False) -> list[dict[str, Any]]:
+    async def create_dms_template(
+        self,
+        *,
+        company_id: ObjectId,
+        department_id: ObjectId,
+        document_type_id: ObjectId | None,
+        workflow_name: str,
+        description: str,
+        levels: list[dict[str, Any]],
+        actor_id: str,
+    ) -> dict[str, Any]:
+        levels_in = [lv.model_dump() if hasattr(lv, "model_dump") else lv for lv in levels]
+        doc = build_dms_workflow_template_doc(
+            company_id=company_id,
+            department_id=department_id,
+            document_type_id=document_type_id,
+            workflow_name=workflow_name,
+            description=description,
+            levels=levels_in,
+            created_by=actor_id,
+            is_active=True,
+        )
+        if not doc.get("levels"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="At least one approval level is required")
+        for lv in doc["levels"]:
+            aoid = _oid(str(lv["approver_user_id"]), label="approver_user_id")
+            u = await self.users.find_one({"_id": aoid, "is_active": True, "company_id": company_id})
+            if u is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Approver not found in company for stage: {lv.get('stage_name')}",
+                )
+            nr = normalize_role(u.get("role"))
+            if nr not in APPROVER_ROLES:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid approver role for stage: {lv.get('stage_name')}",
+                )
+        ins = await self.templates.insert_one(doc)
+        created = await self.templates.find_one({"_id": ins.inserted_id})
+        return serialize_workflow_template(created)
+
+    async def list_templates(
+        self,
+        *,
+        active_only: bool = False,
+        company_id: str | None = None,
+        user: dict | None = None,
+        document_type_only: bool = False,
+    ) -> list[dict[str, Any]]:
         q: dict[str, Any] = {}
         if active_only:
             q["is_active"] = True
-        cur = self.templates.find(q).sort("created_at", -1)
+        if document_type_only:
+            q["template_kind"] = "document_type"
+        if user is not None:
+            q = apply_company_scope(user, q)
+        elif company_id and str(company_id).strip():
+            q["company_id"] = _oid(company_id.strip(), label="company_id")
+        docs = await _fetch_sorted(self.templates, q, sort_field="created_at", descending=True, limit=500)
         out: list[dict[str, Any]] = []
-        async for d in cur:
+        for d in docs:
             row = serialize_workflow_template(d)
             stages_out: list[dict[str, Any]] = []
             for st in row.get("stages") or []:
@@ -269,7 +460,7 @@ class WorkflowService:
         exists = await self.instances.find_one({"transaction_id": tid, "status": {"$nin": ["cancelled", "rejected"]}})
         if exists:
             return
-        tpl = await self.templates.find_one({"is_active": True}, sort=[("updated_at", -1), ("created_at", -1)])
+        tpl = await _latest_one(self.templates, {"is_active": True}, sort_field="updated_at")
         if tpl is None:
             return
         try:
@@ -285,7 +476,7 @@ class WorkflowService:
         exists = await self.instances.find_one({"transaction_id": tid, "status": {"$nin": ["cancelled", "rejected"]}})
         if exists:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Workflow already active for this transaction")
-        tpl = await self.templates.find_one({"is_active": True}, sort=[("updated_at", -1), ("created_at", -1)])
+        tpl = await _latest_one(self.templates, {"is_active": True}, sort_field="updated_at")
         if tpl is None:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No active workflow template configured")
         txn = await self.proc_tx.find_one({"_id": oid})
@@ -326,25 +517,76 @@ class WorkflowService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Procurement transaction not found")
         return False, po, txn, tref
 
+    async def _workflow_template_for_document_type(self, doc_type: dict[str, Any]) -> dict[str, Any] | None:
+        wt = doc_type.get("workflow_template_id")
+        if wt:
+            tpl = await self.templates.find_one({"_id": wt if isinstance(wt, ObjectId) else ObjectId(str(wt))})
+            if tpl is not None and tpl.get("is_active", True):
+                return tpl
+        type_oid = doc_type.get("_id")
+        if type_oid is None:
+            return None
+        return await _latest_one(
+            self.templates,
+            {
+                "document_type_id": type_oid if isinstance(type_oid, ObjectId) else ObjectId(str(type_oid)),
+                "template_kind": "document_type",
+                "is_active": True,
+            },
+            sort_field="created_at",
+        )
+
     async def try_auto_start_for_dms_document(self, document_oid: ObjectId, user: dict, doc_type: dict[str, Any] | None) -> None:
+        if doc_type is None:
+            return
+        if not doc_type.get("workflow_required"):
+            return
         tid = _dms_workflow_tid(document_oid)
         exists = await self.instances.find_one({"transaction_id": tid, "status": {"$nin": ["cancelled", "rejected"]}})
         if exists:
             return
-        tpl = None
-        if doc_type and doc_type.get("workflow_template_id"):
-            wt = doc_type.get("workflow_template_id")
-            tpl = await self.templates.find_one({"_id": wt if isinstance(wt, ObjectId) else ObjectId(str(wt))})
+        tpl = await self._workflow_template_for_document_type(doc_type)
         if tpl is None:
-            tpl = await self.templates.find_one({"is_active": True}, sort=[("updated_at", -1), ("created_at", -1)])
-        if tpl is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This document type requires approval but has no active workflow template. Re-save the document type workflow in admin.",
+            )
+        await self._materialize_instance_dms(tpl, document_oid, user, tid)
+        if not doc_type.get("workflow_template_id"):
+            await self.types.update_one(
+                {"_id": doc_type["_id"]},
+                {"$set": {"workflow_template_id": tpl["_id"], "workflow_required": True}},
+            )
+
+    async def restart_workflow_for_dms_document(
+        self,
+        document_oid: ObjectId,
+        user: dict,
+        doc_type: dict[str, Any] | None,
+    ) -> None:
+        """Cancel active workflow for document and start fresh (new file version uploaded)."""
+        if doc_type is None or not doc_type.get("workflow_required"):
             return
-        try:
-            await self._materialize_instance_dms(tpl, document_oid, user, tid)
-        except HTTPException:
-            raise
-        except Exception:
-            logger.exception("Workflow auto-start failed for DMS document %s", tid)
+        tid = _dms_workflow_tid(document_oid)
+        now = datetime.now(timezone.utc)
+        active = await self.instances.find(
+            {"transaction_id": tid, "status": {"$nin": ["cancelled", "rejected", "completed"]}},
+        ).to_list(length=20)
+        for inst in active:
+            iid = inst["_id"]
+            await self.instances.update_one(
+                {"_id": iid},
+                {"$set": {"status": "cancelled", "completed_at": now, "updated_at": now}},
+            )
+            await self.tasks.update_many(
+                {"workflow_instance_id": iid, "status": "pending"},
+                {"$set": {"status": "cancelled", "completed_at": now, "updated_at": now}},
+            )
+        tpl = await self._workflow_template_for_document_type(doc_type)
+        if tpl is None:
+            logger.warning("Cannot restart workflow: no template for document type %s", doc_type.get("_id"))
+            return
+        await self._materialize_instance_dms(tpl, document_oid, user, tid)
 
     async def _materialize_instance_dms(
         self,
@@ -353,7 +595,7 @@ class WorkflowService:
         user: dict,
         workflow_tid: str,
     ) -> dict[str, Any]:
-        stages: list[dict[str, Any]] = tpl.get("stages") or []
+        stages: list[dict[str, Any]] = self._template_stages(tpl)
         if not stages:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Template has no stages")
         doc = await self.dms_docs.find_one({"_id": document_oid})
@@ -369,9 +611,12 @@ class WorkflowService:
             workflow_template_id=tpl["_id"],
             transaction_id=workflow_tid,
             current_stage=1,
-            status="in_progress",
+            status="pending",
             started_by=user["id"],
             events=[],
+            document_id=document_oid,
+            company_id=doc.get("company_id"),
+            department_id=doc.get("department_id"),
         )
         ins = await self.instances.insert_one(inst_doc)
         iid = ins.inserted_id
@@ -389,7 +634,7 @@ class WorkflowService:
 
         await self.dms_docs.update_one(
             {"_id": document_oid},
-            {"$set": {"workflow_status": "under_review", "updated_at": now}},
+            {"$set": {"workflow_status": "pending_approval", "updated_at": now}},
         )
 
         assignee = await self._resolve_assignee(stages[0], txn)
@@ -399,6 +644,8 @@ class WorkflowService:
             assigned_to=assignee,
             stage_order=int(stages[0].get("stage_order") or 1),
             stage_name=stages[0].get("stage_name") or "Review",
+            document_id=document_oid,
+            level_order=int(stages[0].get("stage_order") or 1),
         )
         tins = await self.tasks.insert_one(task_doc)
         doc_row = await self.dms_docs.find_one({"_id": document_oid})
@@ -409,21 +656,22 @@ class WorkflowService:
             {"task_id": str(tins.inserted_id), "transaction_id": workflow_tid},
         )
 
-        await create_audit_log(
-            self.db,
-            event_type="workflow_started",
-            entity_type="workflow_instance",
-            entity_id=str(iid),
-            transaction_id=workflow_tid,
+        await self._governance_workflow_log(
+            is_dms=True,
+            legacy_event="workflow_started",
+            document_event="document_workflow_started",
             user=user,
-            metadata={"template_id": str(tpl["_id"]), "stage": stages[0].get("stage_name"), "dms_document": True},
+            transaction_id=workflow_tid,
+            entity_id=str(iid),
+            document_oid=document_oid,
+            metadata={"template_id": str(tpl["_id"]), "stage": stages[0].get("stage_name"), "workflow_stage": stages[0].get("stage_name")},
         )
 
         inst = await self.instances.find_one({"_id": iid})
         return serialize_workflow_instance(inst)
 
     async def _materialize_instance(self, tpl: dict[str, Any], transaction_oid: ObjectId, user: dict) -> dict[str, Any]:
-        stages: list[dict[str, Any]] = tpl.get("stages") or []
+        stages: list[dict[str, Any]] = self._template_stages(tpl)
         if not stages:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Template has no stages")
         tid = str(transaction_oid)
@@ -507,7 +755,10 @@ class WorkflowService:
     ) -> list[dict[str, Any]]:
         uid = _oid(user["id"], label="user id")
         clauses: list[dict[str, Any]] = []
-        if user.get("role") != "admin":
+        if user_role(user) not in (
+            EnterpriseRole.SUPER_ADMIN.value,
+            EnterpriseRole.COMPANY_ADMIN.value,
+        ):
             clauses.append({"assigned_to": uid})
 
         if status_filter and status_filter.strip():
@@ -517,7 +768,8 @@ class WorkflowService:
             else:
                 clauses.append({"status": sf})
         else:
-            clauses.append({"status": {"$in": ["pending", "rejected", "approved", "completed"]}})
+            # Default queue: only pending items the user must act on now.
+            clauses.append({"status": "pending"})
 
         if from_date:
             try:
@@ -551,9 +803,16 @@ class WorkflowService:
                 ors.append({"transaction_id": {"$in": dms_keys}})
             match = {"$and": [match, {"$or": ors}]}
 
-        cur = self.tasks.find(match).sort("created_at", -1).limit(500)
+        task_rows = await _fetch_sorted(self.tasks, match, sort_field="created_at", descending=True, limit=500)
+        inst_cache: dict[ObjectId, dict[str, Any] | None] = {}
         out: list[dict[str, Any]] = []
-        async for t in cur:
+        for t in task_rows:
+            iid = t["workflow_instance_id"]
+            if iid not in inst_cache:
+                inst_cache[iid] = await self.instances.find_one({"_id": iid})
+            inst = inst_cache[iid]
+            if t.get("status") == "pending" and not self._is_active_stage_pending(t, inst):
+                continue
             au = await self._load_user(t["assigned_to"])
             row = serialize_workflow_task(t, assignee=au or {})
             tref = str(t.get("transaction_id") or "")
@@ -569,21 +828,49 @@ class WorkflowService:
         return out
 
     def _can_act_on_task(self, task: dict[str, Any], user: dict) -> bool:
-        if user.get("role") == "admin":
-            return True
-        return str(task.get("assigned_to")) == user.get("id")
+        """Only the user assigned to this stage may approve or reject (admins use force-approve)."""
+        uid = user.get("id")
+        at = task.get("assigned_to")
+        if at is None or uid is None:
+            return False
+        return str(at) == str(uid)
+
+    def _is_active_stage_pending(self, task: dict[str, Any], inst: dict[str, Any] | None) -> bool:
+        """Pending task is actionable only when it matches the workflow's current stage."""
+        if task.get("status") != "pending":
+            return False
+        if inst is None:
+            return False
+        if (inst.get("status") or "") not in ("pending", "in_progress"):
+            return False
+        return int(task.get("stage_order") or 0) == int(inst.get("current_stage") or 0)
+
+    async def _require_actionable_task(self, task: dict[str, Any], user: dict, *, force: bool = False) -> dict[str, Any]:
+        if task.get("status") != "pending":
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Task is not pending")
+        inst = await self.instances.find_one({"_id": task["workflow_instance_id"]})
+        if inst is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow instance not found")
+        if not force and not self._can_act_on_task(task, user):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not assigned to this task")
+        if not force and not self._is_active_stage_pending(task, inst):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This approval is not active yet. Wait until earlier stages are completed.",
+            )
+        return inst
 
     async def approve_task(self, task_id: str, user: dict, comment: str, *, force: bool = False) -> dict[str, Any]:
         tid = _oid(task_id, label="task_id")
         task = await self.tasks.find_one({"_id": tid})
         if task is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
-        if task.get("status") != "pending":
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Task is not pending")
-        if not force and not self._can_act_on_task(task, user):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not assigned to this task")
-        if force and user.get("role") != "admin":
+        if force and user_role(user) not in (
+            EnterpriseRole.SUPER_ADMIN.value,
+            EnterpriseRole.COMPANY_ADMIN.value,
+        ):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator only")
+        inst = await self._require_actionable_task(task, user, force=force)
 
         now = datetime.now(timezone.utc)
         cmt = (comment or "").strip()
@@ -602,11 +889,8 @@ class WorkflowService:
         )
 
         iid = task["workflow_instance_id"]
-        inst = await self.instances.find_one({"_id": iid})
-        if inst is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow instance not found")
         tpl = await self.templates.find_one({"_id": inst["workflow_template_id"]})
-        stages: list[dict[str, Any]] = tpl.get("stages") if tpl else []
+        stages: list[dict[str, Any]] = self._template_stages(tpl) if tpl else []
         is_dms, sub_oid, txn_ctx, tid_str = await self._task_subject(task)
         current = int(inst.get("current_stage") or 1)
 
@@ -627,15 +911,23 @@ class WorkflowService:
                 procurement_id=sub_oid,
                 meta={"task_id": str(tid), "force": force, "comment": cmt},
             )
-        evt_type = "workflow_approved" if current < len(stages) else "workflow_completed"
-        await create_audit_log(
-            self.db,
-            event_type=evt_type,
-            entity_type="workflow_task",
-            entity_id=str(tid),
-            transaction_id=tid_str,
+        legacy_evt = "workflow_approved" if current < len(stages) else "workflow_completed"
+        doc_evt = "document_workflow_approved" if current < len(stages) else "document_workflow_completed"
+        await self._governance_workflow_log(
+            is_dms=is_dms,
+            legacy_event=legacy_evt,
+            document_event=doc_evt,
             user=user,
-            metadata={"stage": task.get("stage_name"), "force": force, "comment": cmt, "dms": is_dms},
+            transaction_id=tid_str,
+            entity_id=str(tid),
+            document_oid=sub_oid if is_dms else None,
+            metadata={
+                "stage": task.get("stage_name"),
+                "workflow_stage": task.get("stage_name"),
+                "force": force,
+                "comment": cmt,
+                "approver": user.get("full_name") or user.get("email"),
+            },
         )
 
         if current >= len(stages):
@@ -662,22 +954,35 @@ class WorkflowService:
             )
             return {"success": True, "workflow_completed": True, "procurement_status": "approved"}
 
+        await self.tasks.update_many(
+            {"workflow_instance_id": iid, "status": "pending", "_id": {"$ne": tid}},
+            {"$set": {"status": "cancelled", "completed_at": now, "updated_at": now}},
+        )
+
         next_stage = current + 1
         stage_def = stages[next_stage - 1]
         txn = txn_ctx
         assignee = await self._resolve_assignee(stage_def, txn or {})
+        doc_oid = sub_oid if is_dms else None
         ntask = build_workflow_task_doc(
             workflow_instance_id=iid,
             transaction_id=task["transaction_id"],
             assigned_to=assignee,
             stage_order=int(stage_def.get("stage_order") or next_stage),
             stage_name=stage_def.get("stage_name") or f"Stage {next_stage}",
+            document_id=doc_oid,
+            level_order=int(stage_def.get("stage_order") or next_stage),
         )
         nins = await self.tasks.insert_one(ntask)
         await self.instances.update_one(
             {"_id": iid},
             {"$set": {"current_stage": next_stage, "status": "in_progress", "updated_at": now}},
         )
+        if is_dms:
+            await self.dms_docs.update_one(
+                {"_id": sub_oid},
+                {"$set": {"workflow_status": "under_review", "updated_at": now}},
+            )
         u = await self._load_user(assignee)
         if is_dms:
             doc_row = await self.dms_docs.find_one({"_id": sub_oid})
@@ -699,10 +1004,7 @@ class WorkflowService:
         task = await self.tasks.find_one({"_id": tid})
         if task is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
-        if task.get("status") != "pending":
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Comments are only allowed on pending tasks")
-        if not self._can_act_on_task(task, user):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not assigned to this task")
+        await self._require_actionable_task(task, user)
         now = datetime.now(timezone.utc)
         entry = {"user_id": user["id"], "text": comment.strip(), "created_at": now}
         await self.tasks.update_one({"_id": tid}, {"$push": {"comments": entry}, "$set": {"updated_at": now}})
@@ -727,10 +1029,7 @@ class WorkflowService:
         task = await self.tasks.find_one({"_id": tid})
         if task is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
-        if task.get("status") != "pending":
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Task is not pending")
-        if not self._can_act_on_task(task, user):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not assigned to this task")
+        inst = await self._require_actionable_task(task, user)
 
         now = datetime.now(timezone.utc)
         cmt = comment.strip()
@@ -748,16 +1047,72 @@ class WorkflowService:
             },
         )
         iid = task["workflow_instance_id"]
-        is_dms, sub_oid, _txn_ctx, tid_str = await self._task_subject(task)
-        current = int(task.get("stage_order") or 1)
+        is_dms, sub_oid, txn_ctx, tid_str = await self._task_subject(task)
+        current = int(inst.get("current_stage") or task.get("stage_order") or 1)
+        tpl = await self.templates.find_one({"_id": inst["workflow_template_id"]})
+        stages: list[dict[str, Any]] = self._template_stages(tpl) if tpl else []
 
-        await self.instances.update_one(
-            {"_id": iid},
-            {"$set": {"status": "rejected", "completed_at": now, "updated_at": now}},
-        )
         await self._push_event(
             iid,
             {"user_id": user["id"], "action": "task_rejected", "stage": current, "stage_name": task.get("stage_name"), "comment": cmt},
+        )
+
+        # Later stage: send back to previous approver for re-review.
+        if current > 1 and stages and current - 1 <= len(stages):
+            prev_stage = current - 1
+            stage_def = stages[prev_stage - 1]
+            assignee = await self._resolve_assignee(stage_def, txn_ctx or {})
+            await self.tasks.update_many(
+                {"workflow_instance_id": iid, "status": "pending", "_id": {"$ne": tid}},
+                {"$set": {"status": "cancelled", "completed_at": now, "updated_at": now}},
+            )
+            doc_oid = sub_oid if is_dms else None
+            rtn = build_workflow_task_doc(
+                workflow_instance_id=iid,
+                transaction_id=task["transaction_id"],
+                assigned_to=assignee,
+                stage_order=int(stage_def.get("stage_order") or prev_stage),
+                stage_name=stage_def.get("stage_name") or f"Stage {prev_stage}",
+                document_id=doc_oid,
+                level_order=int(stage_def.get("stage_order") or prev_stage),
+            )
+            rins = await self.tasks.insert_one(rtn)
+            await self.instances.update_one(
+                {"_id": iid},
+                {"$set": {"current_stage": prev_stage, "status": "in_progress", "updated_at": now}},
+            )
+            if is_dms:
+                await self.dms_docs.update_one(
+                    {"_id": sub_oid},
+                    {"$set": {"workflow_status": "returned", "updated_at": now}},
+                )
+            else:
+                await self.proc_tx.update_one({"_id": sub_oid}, {"$set": {"status": "under_review", "updated_at": now}})
+            label = ""
+            if is_dms:
+                doc_row = await self.dms_docs.find_one({"_id": sub_oid})
+                label = (doc_row or {}).get("title") or (doc_row or {}).get("original_name") or "Document"
+            await self._notify(
+                str(assignee),
+                f"Returned for review ({stage_def.get('stage_name')}): {label}. Reason: {cmt}",
+                {"task_id": str(rins.inserted_id), "transaction_id": tid_str},
+            )
+            await self._governance_workflow_log(
+                is_dms=is_dms,
+                legacy_event="workflow_returned",
+                document_event="document_workflow_rejected",
+                user=user,
+                transaction_id=tid_str,
+                entity_id=str(tid),
+                document_oid=sub_oid if is_dms else None,
+                metadata={"returned_to_stage": prev_stage, "comment": cmt, "workflow_stage": task.get("stage_name")},
+            )
+            return {"success": True, "workflow_status": "returned", "returned_to_stage": prev_stage}
+
+        # First stage reject: end workflow and notify uploader.
+        await self.instances.update_one(
+            {"_id": iid},
+            {"$set": {"status": "rejected", "completed_at": now, "updated_at": now}},
         )
         if is_dms:
             await self.dms_docs.update_one(
@@ -778,15 +1133,26 @@ class WorkflowService:
                 procurement_id=sub_oid,
                 meta={"status": "rejected", "source": "workflow"},
             )
-        await create_audit_log(
-            self.db,
-            event_type="workflow_rejected",
-            entity_type="workflow_task",
-            entity_id=str(tid),
-            transaction_id=tid_str,
+        await self._governance_workflow_log(
+            is_dms=is_dms,
+            legacy_event="workflow_rejected",
+            document_event="document_workflow_rejected",
             user=user,
-            metadata={"stage": task.get("stage_name"), "comment": cmt, "dms": is_dms},
+            transaction_id=tid_str,
+            entity_id=str(tid),
+            document_oid=sub_oid if is_dms else None,
+            metadata={"stage": task.get("stage_name"), "workflow_stage": task.get("stage_name"), "comment": cmt},
         )
+        if is_dms:
+            doc_row = await self.dms_docs.find_one({"_id": sub_oid})
+            uploader = (doc_row or {}).get("uploaded_by")
+            label = (doc_row or {}).get("title") or (doc_row or {}).get("original_name") or "Document"
+            if uploader:
+                await self._notify(
+                    str(uploader),
+                    f"Document rejected at {task.get('stage_name')}: {label}. Reason: {cmt}",
+                    {"task_id": str(tid), "transaction_id": tid_str},
+                )
 
         await self.tasks.update_many(
             {"workflow_instance_id": iid, "status": "pending"},
@@ -813,12 +1179,18 @@ class WorkflowService:
             if not self._can_access_procurement(txn, user):
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
             tid = str(oid)
-        inst = await self.instances.find_one({"transaction_id": tid}, sort=[("started_at", -1)])
+        inst = await _latest_one(self.instances, {"transaction_id": tid}, sort_field="started_at")
         if inst is None:
             return {"success": True, "instance": None, "tasks": [], "events": [], "template": None}
         tpl = await self.templates.find_one({"_id": inst["workflow_template_id"]})
         tasks: list[dict[str, Any]] = []
-        async for t in self.tasks.find({"workflow_instance_id": inst["_id"]}).sort("created_at", 1):
+        for t in await _fetch_sorted(
+            self.tasks,
+            {"workflow_instance_id": inst["_id"]},
+            sort_field="created_at",
+            descending=False,
+            limit=200,
+        ):
             u = await self._load_user(t["assigned_to"])
             tasks.append(serialize_workflow_task(t, assignee=u or {}))
         return {
@@ -835,14 +1207,15 @@ class WorkflowService:
         tids = [str(x) for x in transaction_oids]
         out: dict[str, dict[str, Any]] = {}
         for tid in tids:
-            inst = await self.instances.find_one(
+            inst = await _latest_one(
+                self.instances,
                 {"transaction_id": tid, "status": {"$nin": ["cancelled"]}},
-                sort=[("started_at", -1)],
+                sort_field="started_at",
             )
             if inst is None:
                 continue
             tpl = await self.templates.find_one({"_id": inst["workflow_template_id"]})
-            stgs = tpl.get("stages") if tpl else []
+            stgs = self._template_stages(tpl) if tpl else []
             stage_name = ""
             if stgs:
                 idx = max(0, min(int(inst.get("current_stage") or 1), len(stgs)) - 1)
@@ -899,9 +1272,16 @@ class WorkflowService:
             txn_ids = await self.proc_tx.distinct("_id", {"transaction_id": rx})
             match["transaction_id"] = {"$in": [str(x) for x in txn_ids]}
         total = await self.instances.count_documents(match)
-        cur = self.instances.find(match).sort("started_at", -1).skip(skip).limit(page_size)
+        inst_page = await _fetch_sorted(
+            self.instances,
+            match,
+            sort_field="started_at",
+            descending=True,
+            limit=page_size,
+            skip=skip,
+        )
         rows: list[dict[str, Any]] = []
-        async for inst in cur:
+        for inst in inst_page:
             tref = str(inst.get("transaction_id") or "")
             if _is_dms_workflow_tid(tref):
                 doc = await self.dms_docs.find_one({"_id": _oid(tref[4:], label="document_id")})
@@ -914,9 +1294,10 @@ class WorkflowService:
                 txn_label = proc.get("transaction_id") if proc else ""
                 vendor = proc.get("vendor_name") if proc else ""
                 pstatus = proc.get("status") if proc else ""
-            pending = await self.tasks.find_one(
+            pending = await _latest_one(
+                self.tasks,
                 {"workflow_instance_id": inst["_id"], "status": "pending"},
-                sort=[("created_at", -1)],
+                sort_field="created_at",
             )
             assignee_name = "—"
             assignee_id = ""
@@ -933,7 +1314,7 @@ class WorkflowService:
                     starter = None
             tpl = await self.templates.find_one({"_id": inst["workflow_template_id"]})
             stage_label = ""
-            stgs = tpl.get("stages") if tpl else []
+            stgs = self._template_stages(tpl) if tpl else []
             if stgs:
                 i = max(0, min(int(inst.get("current_stage") or 1), len(stgs)) - 1)
                 stage_label = stgs[i].get("stage_name") or ""

@@ -15,6 +15,7 @@ class UserPublic(BaseModel):
     email: EmailStr
     role: str
     company_id: str | None = None
+    department_id: str | None = None
     department: str = ""
     designation: str = ""
     is_active: bool = True
@@ -22,6 +23,10 @@ class UserPublic(BaseModel):
     updated_at: Optional[datetime] = None
     last_login_at: Optional[datetime] = None
     permissions: list[str] = []
+    access_scope: str = "department"
+    allowed_department_ids: list[str] = []
+    can_view_all_company_documents: bool = False
+    can_manage_all_company_documents: bool = False
 
 
 class LoginResponse(BaseModel):

@@ -48,22 +48,16 @@ export default function EmployeeTasksPage() {
   });
 
   const allSummaryQ = useQuery({
-    queryKey: ['workflows', 'my-tasks', 'summary-all'],
-    queryFn: () => workflowService.getMyTasks({}),
+    queryKey: ['workflows', 'my-tasks', 'summary-pending'],
+    queryFn: () => workflowService.getMyTasks({ status: 'pending' }),
     staleTime: 30_000,
   });
 
   const items = tasksQ.data?.items ?? [];
 
   const summary = useMemo(() => {
-    const a = allSummaryQ.data?.items ?? [];
-    const pending = a.filter((t) => t.status === 'pending').length;
-    const rejected = a.filter((t) => t.status === 'rejected').length;
-    const completed = a.filter((t) => t.status === 'completed' || t.status === 'approved').length;
-    const approvedToday = a.filter(
-      (t) => t.status === 'approved' && t.completed_at && isToday(new Date(t.completed_at)),
-    ).length;
-    return { pending, rejected, completed, approvedToday };
+    const pending = allSummaryQ.data?.items?.length ?? 0;
+    return { pending };
   }, [allSummaryQ.data]);
 
   const [modalTask, setModalTask] = useState<WorkflowTask | null>(null);
@@ -73,16 +67,13 @@ export default function EmployeeTasksPage() {
       <div>
         <h2 className="text-2xl font-semibold tracking-tight text-ultrion-text-primary">My tasks</h2>
         <p className="text-sm text-ultrion-text-secondary mt-1">
-          Approval queue, review assignments, and workflow actions tied to procurement operations.
+          Only your current-stage approvals appear here. The next level is notified after you approve.
         </p>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-6">
         {[
-          { label: 'Pending tasks', value: summary.pending, icon: ClipboardList },
-          { label: 'Approved today', value: summary.approvedToday, icon: CheckCircle2 },
-          { label: 'Rejected', value: summary.rejected, icon: XCircle },
-          { label: 'Completed / approved', value: summary.completed, icon: ThumbsUp },
+          { label: 'Awaiting your action', value: summary.pending, icon: ClipboardList },
         ].map((c) => (
           <div key={c.label} className="enterprise-card p-6">
             <div className="flex items-start justify-between gap-4">
@@ -224,9 +215,11 @@ function TaskActionModal({
   onInvalidate: () => void;
 }) {
   const [comment, setComment] = useState('');
+  const isDms = String(task.transaction_id || '').startsWith('dms:');
   const detailQ = useQuery({
     queryKey: ['procurement', task.transaction_id, 'task-modal'],
     queryFn: () => procurementService.getById(task.transaction_id),
+    enabled: !isDms,
   });
   const histQ = useQuery({
     queryKey: ['workflows', 'history', task.transaction_id, 'task-modal'],
@@ -236,7 +229,10 @@ function TaskActionModal({
   const approveM = useMutation({
     mutationFn: () => workflowService.approveTask(task.id, comment),
     onSuccess: async (res) => {
-      toast.success(res.workflow_completed ? 'Workflow completed' : 'Task approved');
+      const msg = res.workflow_completed
+        ? 'Workflow completed — document approved'
+        : 'Approved — sent to next approver';
+      toast.success(msg);
       onInvalidate();
       onClose();
     },
@@ -245,8 +241,12 @@ function TaskActionModal({
 
   const rejectM = useMutation({
     mutationFn: () => workflowService.rejectTask(task.id, comment.trim()),
-    onSuccess: async () => {
-      toast.success('Task rejected');
+    onSuccess: async (res) => {
+      const msg =
+        res.workflow_status === 'returned'
+          ? 'Returned to previous approver for review'
+          : 'Document rejected — uploader notified';
+      toast.success(msg);
       onInvalidate();
       onClose();
     },
@@ -280,35 +280,46 @@ function TaskActionModal({
           </button>
         </div>
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
-          <section className="rounded-xl border border-ultrion-border p-4 bg-ultrion-bg/30">
-            <h4 className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest mb-2">Transaction</h4>
-            {detailQ.isLoading ? (
-              <Loader2 className="animate-spin text-ultrion-text-muted" size={18} />
-            ) : txn ? (
-              <div className="text-xs space-y-1">
-                <p>
-                  <span className="text-ultrion-text-muted">Vendor:</span> {txn.vendor_name}
-                </p>
-                <p>
-                  <span className="text-ultrion-text-muted">Status:</span> {txn.status}
-                </p>
-              </div>
-            ) : (
-              <p className="text-xs text-ultrion-text-muted">Could not load transaction.</p>
-            )}
-          </section>
+          {!isDms ? (
+            <>
+              <section className="rounded-xl border border-ultrion-border p-4 bg-ultrion-bg/30">
+                <h4 className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest mb-2">Transaction</h4>
+                {detailQ.isLoading ? (
+                  <Loader2 className="animate-spin text-ultrion-text-muted" size={18} />
+                ) : txn ? (
+                  <div className="text-xs space-y-1">
+                    <p>
+                      <span className="text-ultrion-text-muted">Vendor:</span> {txn.vendor_name}
+                    </p>
+                    <p>
+                      <span className="text-ultrion-text-muted">Status:</span> {txn.status}
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-xs text-ultrion-text-muted">Could not load transaction.</p>
+                )}
+              </section>
 
-          <section>
-            <h4 className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest mb-2">Documents</h4>
-            <ul className="text-xs space-y-1 max-h-32 overflow-y-auto">
-              {docs.length === 0 && <li className="text-ultrion-text-muted">No documents</li>}
-              {docs.map((d) => (
-                <li key={d.id} className="truncate border border-ultrion-border rounded-lg px-2 py-1 bg-white">
-                  {d.document_type} · {d.original_name}
-                </li>
-              ))}
-            </ul>
-          </section>
+              <section>
+                <h4 className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest mb-2">Documents</h4>
+                <ul className="text-xs space-y-1 max-h-32 overflow-y-auto">
+                  {docs.length === 0 && <li className="text-ultrion-text-muted">No documents</li>}
+                  {docs.map((d) => (
+                    <li key={d.id} className="truncate border border-ultrion-border rounded-lg px-2 py-1 bg-white">
+                      {d.document_type} · {d.original_name}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            </>
+          ) : (
+            <section className="rounded-xl border border-ultrion-border p-4 bg-ultrion-bg/30">
+              <h4 className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest mb-2">Document approval</h4>
+              <p className="text-xs text-ultrion-text-secondary">
+                {task.transaction_label || 'Repository document'} — stage: {task.stage_name}
+              </p>
+            </section>
+          )}
 
           <section>
             <h4 className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest mb-2">Workflow history</h4>

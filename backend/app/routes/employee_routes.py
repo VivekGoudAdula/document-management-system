@@ -16,7 +16,7 @@ def _svc() -> EmployeeService:
 @router.get("/dashboard", summary="Employee operational dashboard")
 async def employee_dashboard(current_user: dict = Depends(require_employee)):
     user = serialize_user(current_user)
-    data = await _svc().dashboard(user_id=user["id"])
+    data = await _svc().dashboard(user_id=user["id"], user=current_user)
     return {"success": True, **data}
 
 

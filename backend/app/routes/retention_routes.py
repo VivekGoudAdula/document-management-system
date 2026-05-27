@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, Query
 
 from app.core.database import get_database
-from app.core.dependencies import get_current_user, require_admin, require_roles
+from app.core.dependencies import get_current_user, require_company_admin_or_super
 from app.models.user_model import serialize_user
 from app.schemas.retention_schema import LegalHoldRequest, RetentionPolicyCreateRequest, RetentionPolicyUpdateRequest
 from app.services.retention_service import RetentionService
@@ -14,7 +14,7 @@ def _svc() -> RetentionService:
 
 
 @router.get("/dashboard", summary="Retention governance dashboard")
-async def retention_dashboard(current_user: dict = Depends(require_roles("admin", "employee"))):
+async def retention_dashboard(current_user: dict = Depends(get_current_user)):
     user = serialize_user(current_user)
     data = await _svc().governance_dashboard(user)
     return {"success": True, **data}
@@ -23,7 +23,7 @@ async def retention_dashboard(current_user: dict = Depends(require_roles("admin"
 @router.post("/policies", summary="Create retention policy")
 async def create_policy(
     payload: RetentionPolicyCreateRequest,
-    admin: dict = Depends(require_admin),
+    admin: dict = Depends(require_company_admin_or_super),
 ):
     actor = serialize_user(admin)
     pol = await _svc().create_policy(payload, actor=actor)
@@ -31,7 +31,7 @@ async def create_policy(
 
 
 @router.get("/policies", summary="List retention policies")
-async def list_policies(_: dict = Depends(require_admin)):
+async def list_policies(_: dict = Depends(require_company_admin_or_super)):
     items = await _svc().list_policies()
     return {"success": True, "items": items}
 
@@ -40,7 +40,7 @@ async def list_policies(_: dict = Depends(require_admin)):
 async def update_policy(
     policy_id: str,
     payload: RetentionPolicyUpdateRequest,
-    admin: dict = Depends(require_admin),
+    admin: dict = Depends(require_company_admin_or_super),
 ):
     actor = serialize_user(admin)
     pol = await _svc().update_policy(policy_id, payload, actor=actor)
@@ -48,14 +48,14 @@ async def update_policy(
 
 
 @router.post("/apply/{policy_id}", summary="Apply a retention policy now")
-async def apply_policy(policy_id: str, admin: dict = Depends(require_admin)):
+async def apply_policy(policy_id: str, admin: dict = Depends(require_company_admin_or_super)):
     actor = serialize_user(admin)
     result = await _svc().apply_policy(policy_id, actor=actor)
     return {"success": True, **result}
 
 
 @router.post("/process", summary="Run retention engine for all auto-archive policies")
-async def process_retention(admin: dict = Depends(require_admin)):
+async def process_retention(admin: dict = Depends(require_company_admin_or_super)):
     actor = serialize_user(admin)
     result = await _svc().process_retention_policies(actor=actor)
     return {"success": True, **result}
@@ -67,7 +67,7 @@ async def list_archived(
     page_size: int = Query(20, ge=1, le=100),
     search: str | None = None,
     restore_available: bool | None = None,
-    current_user: dict = Depends(require_roles("admin", "employee")),
+    current_user: dict = Depends(get_current_user),
 ):
     user = serialize_user(current_user)
     items, total = await _svc().list_archived(
@@ -81,7 +81,7 @@ async def list_archived(
 
 
 @router.post("/restore/{archived_document_id}", summary="Restore archived document to active procurement storage")
-async def restore_archived(archived_document_id: str, admin: dict = Depends(require_admin)):
+async def restore_archived(archived_document_id: str, admin: dict = Depends(require_company_admin_or_super)):
     actor = serialize_user(admin)
     data = await _svc().restore_archived(archived_document_id, actor=actor)
     return {"success": True, **data}
@@ -91,7 +91,7 @@ async def restore_archived(archived_document_id: str, admin: dict = Depends(requ
 async def legal_hold(
     document_id: str,
     payload: LegalHoldRequest,
-    admin: dict = Depends(require_admin),
+    admin: dict = Depends(require_company_admin_or_super),
 ):
     actor = serialize_user(admin)
     data = await _svc().set_legal_hold(document_id, payload.enabled, actor=actor)

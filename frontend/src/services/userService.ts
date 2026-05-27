@@ -8,6 +8,7 @@ export interface CreateUserPayload {
   role: string;
   company_id?: string | null;
   department?: string;
+  department_id?: string;
   designation?: string;
 }
 
@@ -16,6 +17,7 @@ export interface UpdateUserPayload {
   role?: string;
   company_id?: string | null;
   department?: string;
+  department_id?: string;
   designation?: string;
 }
 

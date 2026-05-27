@@ -2,20 +2,24 @@ import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
-import { dmsConfigService } from '../../services/dmsConfigService';
-import { companyService } from '../../services/companyService';
+import { dmsConfigService, type CategoryRow } from '../../services/dmsConfigService';
+import TableRowActions from '../common/TableRowActions';
 import { extractApiError } from '../../lib/axios';
 import { cn } from '../../lib/utils';
 import { FormRow, dmsAdminControlClass } from '../forms/AdminFormFields';
+import { useAuthStore } from '../../store/authStore';
+import { EMPLOYEE_CATEGORIES_QUERY_KEY } from '../portals/EmployeeSidebar';
 
 export default function AdminCategoriesPage() {
   const qc = useQueryClient();
-  const [companyId, setCompanyId] = useState('');
+  const companyId = useAuthStore((s) => s.user?.company_id?.trim() ?? '');
   const [departmentId, setDepartmentId] = useState('');
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [editRow, setEditRow] = useState<CategoryRow | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editDesc, setEditDesc] = useState('');
 
-  const companiesQ = useQuery({ queryKey: ['companies'], queryFn: () => companyService.list() });
   const departmentsQ = useQuery({
     queryKey: ['dms', 'departments', companyId],
     queryFn: async () => (await dmsConfigService.departments({ company_id: companyId })).data,
@@ -28,14 +32,36 @@ export default function AdminCategoriesPage() {
   });
 
   const createM = useMutation({
-    mutationFn: () => dmsConfigService.createCategory({ company_id: companyId, department_id: departmentId, name, description }),
+    mutationFn: () => dmsConfigService.createCategory({ department_id: departmentId, name, description }),
     onSuccess: async () => {
       toast.success('Category created');
       setName('');
       setDescription('');
       await qc.invalidateQueries({ queryKey: ['dms', 'categories'] });
+      await qc.invalidateQueries({ queryKey: [EMPLOYEE_CATEGORIES_QUERY_KEY] });
     },
     onError: (e) => toast.error(extractApiError(e, 'Failed')),
+  });
+
+  const updateM = useMutation({
+    mutationFn: () => dmsConfigService.updateCategory(editRow!.id, { name: editName.trim(), description: editDesc.trim() }),
+    onSuccess: async () => {
+      toast.success('Category updated');
+      setEditRow(null);
+      await qc.invalidateQueries({ queryKey: ['dms', 'categories'] });
+      await qc.invalidateQueries({ queryKey: [EMPLOYEE_CATEGORIES_QUERY_KEY] });
+    },
+    onError: (e) => toast.error(extractApiError(e, 'Update failed')),
+  });
+
+  const deactivateM = useMutation({
+    mutationFn: (row: CategoryRow) => dmsConfigService.updateCategory(row.id, { is_active: false }),
+    onSuccess: async () => {
+      toast.success('Category deactivated');
+      await qc.invalidateQueries({ queryKey: ['dms', 'categories'] });
+      await qc.invalidateQueries({ queryKey: [EMPLOYEE_CATEGORIES_QUERY_KEY] });
+    },
+    onError: (e) => toast.error(extractApiError(e, 'Update failed')),
   });
 
   const selectWrap = (child: React.ReactNode) => (
@@ -59,27 +85,6 @@ export default function AdminCategoriesPage() {
         </div>
 
         <div className="grid max-w-4xl gap-6 md:grid-cols-2">
-          <FormRow id="cat-company" label="Organization" required>
-            {selectWrap(
-              <select
-                id="cat-company"
-                className={cn(dmsAdminControlClass, 'appearance-none pr-10')}
-                value={companyId}
-                onChange={(e) => {
-                  setCompanyId(e.target.value);
-                  setDepartmentId('');
-                }}
-              >
-                <option value="">Select organization…</option>
-                {(companiesQ.data?.items ?? []).map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.company_name}
-                  </option>
-                ))}
-              </select>,
-            )}
-          </FormRow>
-
           <FormRow id="cat-dept" label="Department" required hint="Categories belong to one department.">
             {selectWrap(
               <select
@@ -145,20 +150,88 @@ export default function AdminCategoriesPage() {
         </div>
         {listQ.isError ? (
           <div className="px-6 py-8 text-center text-sm text-red-600">{extractApiError(listQ.error, 'Could not load categories.')}</div>
-        ) : !companyId || !departmentId ? (
-          <div className="p-8 text-center text-sm text-ultrion-text-muted">Select an organization and department to see categories.</div>
+        ) : !departmentId ? (
+          <div className="p-8 text-center text-sm text-ultrion-text-muted">Select a department to see categories.</div>
         ) : (
-          (listQ.data?.items ?? []).map((c) => (
-            <div key={c.id} className="border-b border-ultrion-border px-6 py-4 last:border-b-0">
-              <p className="font-semibold text-ultrion-text-primary">{c.name}</p>
-              <p className="mt-1 text-xs text-ultrion-text-muted">{c.description || '—'}</p>
-            </div>
-          ))
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[640px] border-collapse text-sm">
+              <thead>
+                <tr className="bg-ultrion-bg/50 border-b border-ultrion-border">
+                  <th className="table-header">Name</th>
+                  <th className="table-header">Description</th>
+                  <th className="table-header">Status</th>
+                  <th className="table-header text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(listQ.data?.items ?? []).map((c) => (
+                  <tr key={c.id} className="border-b border-ultrion-border hover:bg-ultrion-accent/[0.02]">
+                    <td className="table-cell font-semibold">{c.name}</td>
+                    <td className="table-cell text-ultrion-text-secondary">{c.description || '—'}</td>
+                    <td className="table-cell">
+                      <span
+                        className={cn(
+                          'text-[10px] font-bold uppercase px-2 py-1 rounded-md border',
+                          c.is_active
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                            : 'border-ultrion-border bg-ultrion-bg text-ultrion-text-muted',
+                        )}
+                      >
+                        {c.is_active ? 'Active' : 'Inactive'}
+                      </span>
+                    </td>
+                    <td className="table-cell text-right">
+                      <TableRowActions
+                        onEdit={() => {
+                          setEditRow(c);
+                          setEditName(c.name);
+                          setEditDesc(c.description || '');
+                        }}
+                        onDelete={() => {
+                          if (!window.confirm(`Deactivate category "${c.name}"?`)) return;
+                          deactivateM.mutate(c);
+                        }}
+                        deleteLabel="Deactivate"
+                        disableDelete={!c.is_active}
+                      />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
-        {companyId && departmentId && !listQ.isLoading && !listQ.isError && (listQ.data?.items ?? []).length === 0 ? (
+        {departmentId && !listQ.isLoading && !listQ.isError && (listQ.data?.items ?? []).length === 0 ? (
           <div className="p-8 text-center text-sm text-ultrion-text-muted">No categories yet for this department.</div>
         ) : null}
       </div>
+
+      {editRow && (
+        <div className="fixed inset-0 z-[80] bg-ultrion-navy/50 flex items-center justify-center p-6">
+          <div className="bg-white w-full max-w-md rounded-2xl border border-ultrion-border shadow-xl p-6 space-y-4">
+            <h3 className="text-sm font-bold">Edit category</h3>
+            <FormRow id="edit-cat-name" label="Name" required>
+              <input id="edit-cat-name" className={dmsAdminControlClass} value={editName} onChange={(e) => setEditName(e.target.value)} />
+            </FormRow>
+            <FormRow id="edit-cat-desc" label="Description">
+              <input id="edit-cat-desc" className={dmsAdminControlClass} value={editDesc} onChange={(e) => setEditDesc(e.target.value)} />
+            </FormRow>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" className="text-xs font-bold text-ultrion-text-muted" onClick={() => setEditRow(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={updateM.isPending || !editName.trim()}
+                onClick={() => updateM.mutate()}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-ultrion-navy text-white disabled:opacity-50"
+              >
+                Save
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -49,6 +49,12 @@ async def connect_to_mongo() -> None:
     # application via an explicit pre-check + write.
     try:
         await mongo.database["users"].create_index("email", unique=True)
+        await mongo.database["users"].create_index([("company_id", 1), ("role", 1)])
+        await mongo.database["users"].create_index([("department_id", 1), ("role", 1)])
+        await mongo.database["users"].create_index("role")
+        await mongo.database["users"].create_index("access_scope")
+        await mongo.database["users"].create_index("allowed_department_ids")
+        await mongo.database["users"].create_index([("company_id", 1), ("department_id", 1)])
     except OperationFailure as exc:
         _warn_index_failure("users.email unique index", exc)
 
@@ -71,8 +77,35 @@ async def connect_to_mongo() -> None:
         await mongo.database["documents"].create_index([("company_id", 1), ("department_id", 1), ("uploaded_at", -1)])
         await mongo.database["documents"].create_index([("document_type_id", 1)])
         await mongo.database["documents"].create_index([("legacy_procurement_document_id", 1)])
+        await mongo.database["documents"].create_index([("latest_version_id", 1)])
     except OperationFailure as exc:
         _warn_index_failure("enterprise documents index", exc)
+
+    try:
+        await mongo.database["document_versions"].create_index(
+            [("document_id", 1), ("version_number", -1)],
+            unique=True,
+        )
+        await mongo.database["document_versions"].create_index([("document_id", 1), ("created_at", -1)])
+    except OperationFailure as exc:
+        _warn_index_failure("document_versions indexes", exc)
+
+    try:
+        from app.services.document_version_service import DocumentVersionService
+
+        migrated = await DocumentVersionService(mongo.database).migrate_all_legacy_documents()
+        if migrated:
+            logger.info("Migrated %s legacy documents to document_versions v1", migrated)
+    except Exception as exc:
+        logger.warning("document_versions migration skipped: %s", exc)
+
+    # Document shares (enterprise governance visibility + audit)
+    try:
+        await mongo.database["document_shares"].create_index([("document_id", 1), ("permission", 1), ("expires_at", 1)])
+        await mongo.database["document_shares"].create_index([("shared_with_user_id", 1), ("permission", 1), ("expires_at", 1)])
+        await mongo.database["document_shares"].create_index([("shared_with_department_id", 1), ("permission", 1), ("expires_at", 1)])
+    except OperationFailure as exc:
+        _warn_index_failure("document_shares indexes", exc)
 
     for coll, keys in (
         ("departments", [("company_id", 1), ("name", 1)]),
@@ -129,8 +162,15 @@ async def connect_to_mongo() -> None:
 
     for spec in (
         ("audit_logs", [("timestamp", -1)]),
+        ("audit_logs", [("created_at", -1)]),
         ("audit_logs", [("event_type", 1), ("timestamp", -1)]),
+        ("audit_logs", [("event_category", 1), ("timestamp", -1)]),
+        ("audit_logs", [("company_id", 1), ("timestamp", -1)]),
+        ("audit_logs", [("department_id", 1), ("timestamp", -1)]),
+        ("audit_logs", [("document_id", 1), ("timestamp", -1)]),
         ("audit_logs", [("transaction_id", 1), ("timestamp", -1)]),
+        ("audit_logs", [("performed_by.user_id", 1), ("timestamp", -1)]),
+        ("workflow_instances", [("company_id", 1), ("department_id", 1)]),
         ("retention_policies", [("is_active", 1)]),
         ("archived_documents", [("transaction_id", 1), ("archived_at", -1)]),
     ):
@@ -139,6 +179,13 @@ async def connect_to_mongo() -> None:
             await mongo.database[coll].create_index(list(keys))
         except OperationFailure as exc:
             _warn_index_failure(f"index on {coll}", exc)
+
+    try:
+        from app.core.enterprise_seed import seed_enterprise_hierarchy
+
+        await seed_enterprise_hierarchy(mongo.database)
+    except Exception as exc:
+        logger.warning("Enterprise hierarchy seed skipped: %s", exc)
 
     if settings.AUDIT_RETENTION_SEED:
         try:

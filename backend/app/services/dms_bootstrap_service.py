@@ -138,7 +138,6 @@ async def _seed_demo_company(
     *,
     company_name: str,
     company_code: str,
-    industry: str,
     departments_spec: list[tuple[str, list[tuple[str, list[tuple[str, str, list[dict]]]]]]],
     created_by: str,
 ) -> ObjectId | None:
@@ -149,7 +148,7 @@ async def _seed_demo_company(
     if existing:
         return existing.get("_id")
     ins = await companies.insert_one(
-        build_company_document(company_name=company_name, company_code=company_code, industry=industry)
+        build_company_document(company_name=company_name, company_code=company_code)
     )
     cid = ins.inserted_id
     departments = db["departments"]
@@ -209,7 +208,9 @@ async def migrate_procurement_documents(db: AsyncIOMotorDatabase) -> int:
                     cid = u["company_id"]
         if cid is None:
             continue
-        admin = await db["users"].find_one({"role": "admin"}, sort=[("_id", 1)])
+        admin = await db["users"].find_one({"role": "super_admin"}, sort=[("_id", 1)])
+        if admin is None:
+            admin = await db["users"].find_one({"role": "admin"}, sort=[("_id", 1)])
         created_by = str(admin["_id"]) if admin else "system"
         dept_id, _cat_id, type_map = await _ensure_procurement_template(db, company_id=cid, created_by=created_by)
         dt = (pd.get("document_type") or "PO").upper()
@@ -258,7 +259,9 @@ async def run_platform_bootstrap(db: AsyncIOMotorDatabase) -> None:
 
     await ensure_legacy_transaction_documents_collection(db)
 
-    admin = await db["users"].find_one({"role": "admin"}, sort=[("_id", 1)])
+    admin = await db["users"].find_one({"role": "super_admin"}, sort=[("_id", 1)])
+    if admin is None:
+        admin = await db["users"].find_one({"role": "admin"}, sort=[("_id", 1)])
     created_by = str(admin["_id"]) if admin else "system"
 
     async for co in db["companies"].find({"is_active": True}):
@@ -268,7 +271,6 @@ async def run_platform_bootstrap(db: AsyncIOMotorDatabase) -> None:
         db,
         company_name="Apex Finance Holdings",
         company_code="FIN",
-        industry="Finance",
         departments_spec=[
             (
                 "Finance",
@@ -290,7 +292,6 @@ async def run_platform_bootstrap(db: AsyncIOMotorDatabase) -> None:
         db,
         company_name="Northwind People Services",
         company_code="HRX",
-        industry="Human Resources",
         departments_spec=[
             (
                 "HR",
@@ -312,7 +313,6 @@ async def run_platform_bootstrap(db: AsyncIOMotorDatabase) -> None:
         db,
         company_name="Helix Healthcare Group",
         company_code="HLTH",
-        industry="Healthcare",
         departments_spec=[
             (
                 "Clinical",

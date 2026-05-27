@@ -21,9 +21,10 @@ def build_department_doc(
     description: str,
     created_by: str,
     is_active: bool = True,
+    poc_user_id: ObjectId | None = None,
 ) -> dict[str, Any]:
     now = _now()
-    return {
+    row: dict[str, Any] = {
         "company_id": company_id,
         "name": name.strip(),
         "description": (description or "").strip(),
@@ -32,15 +33,20 @@ def build_department_doc(
         "created_at": now,
         "updated_at": now,
     }
+    if poc_user_id is not None:
+        row["poc_user_id"] = poc_user_id
+    return row
 
 
 def serialize_department(doc: dict[str, Any]) -> dict[str, Any]:
     cid = doc.get("company_id")
+    poc = doc.get("poc_user_id")
     return {
         "id": str(doc["_id"]),
         "company_id": str(cid) if cid is not None else None,
         "name": doc.get("name") or "",
         "description": doc.get("description") or "",
+        "poc_user_id": str(poc) if poc is not None else None,
         "is_active": bool(doc.get("is_active", True)),
         "created_by": doc.get("created_by"),
         "created_at": doc.get("created_at"),
@@ -121,6 +127,7 @@ def build_document_type_doc(
     workflow_template_id: ObjectId | None,
     retention_policy_id: ObjectId | None,
     metadata_schema: list[dict[str, Any]],
+    workflow_required: bool = False,
     is_active: bool = True,
 ) -> dict[str, Any]:
     now = _now()
@@ -134,6 +141,7 @@ def build_document_type_doc(
         "description": (description or "").strip(),
         "allowed_extensions": exts,
         "metadata_schema": normalize_metadata_schema(metadata_schema),
+        "workflow_required": bool(workflow_required),
         "is_active": is_active,
         "created_at": now,
         "updated_at": now,
@@ -161,6 +169,7 @@ def serialize_document_type(doc: dict[str, Any]) -> dict[str, Any]:
         "description": doc.get("description") or "",
         "allowed_extensions": doc.get("allowed_extensions") or [],
         "workflow_template_id": str(wid) if wid is not None else None,
+        "workflow_required": bool(doc.get("workflow_required", False)),
         "retention_policy_id": str(rid) if rid is not None else None,
         "metadata_schema": doc.get("metadata_schema") or [],
         "is_active": bool(doc.get("is_active", True)),
@@ -178,6 +187,7 @@ def build_repository_document_doc(
     title: str,
     description: str,
     metadata_values: dict[str, Any],
+    tags: list[str] | None = None,
     file_name: str,
     original_name: str,
     file_path: str,
@@ -200,6 +210,7 @@ def build_repository_document_doc(
         "title": (title or original_name or "Document").strip()[:500],
         "description": (description or "").strip()[:2000],
         "metadata_values": dict(metadata_values or {}),
+        "tags": list(tags or []),
         "file_name": file_name,
         "original_name": original_name,
         "file_path": file_path,
@@ -211,6 +222,10 @@ def build_repository_document_doc(
         "workflow_status": workflow_status or "none",
         "lifecycle_status": "active",
         "legal_hold": False,
+        # Governance soft-delete fields.
+        "is_deleted": False,
+        "deleted_at": None,
+        "deleted_by": None,
         "ai_processed": False,
         "created_at": now,
         "updated_at": now,
@@ -256,17 +271,23 @@ def serialize_repository_document(
         "title": doc.get("title") or "",
         "description": doc.get("description") or "",
         "metadata_values": doc.get("metadata_values") or {},
+        "tags": list(doc.get("tags") or []),
         "file_name": doc.get("file_name") or "",
         "original_name": doc.get("original_name") or "",
         "file_path": doc.get("file_path") or "",
         "file_size": int(doc.get("file_size") or 0),
         "mime_type": doc.get("mime_type") or "",
         "uploaded_by": str(ub) if ub is not None else None,
-        "version": int(doc.get("version") or 1),
+        "version": int(doc.get("current_version") or doc.get("version") or 1),
+        "current_version": int(doc.get("current_version") or doc.get("version") or 1),
+        "latest_version_id": str(doc.get("latest_version_id")) if doc.get("latest_version_id") else None,
         "status": doc.get("status") or "active",
         "workflow_status": doc.get("workflow_status") or "none",
         "lifecycle_status": doc.get("lifecycle_status") or "active",
         "legal_hold": bool(doc.get("legal_hold", False)),
+        "is_deleted": bool(doc.get("is_deleted", False)),
+        "deleted_at": doc.get("deleted_at"),
+        "deleted_by": str(doc.get("deleted_by")) if doc.get("deleted_by") else None,
         "ai_processed": bool(doc.get("ai_processed", False)),
         "retention_policy_id": str(rpid) if rpid is not None else None,
         "legacy_procurement_document_id": str(lpd) if lpd is not None else None,

@@ -4,6 +4,7 @@ import { Archive, Clock, Loader2, Plus, RefreshCw, Shield, X } from 'lucide-reac
 import { toast } from 'sonner';
 import { retentionService, type ArchivedDocumentRow, type RetentionPolicy } from '../../services/retentionService';
 import { extractApiError } from '../../lib/axios';
+import TableRowActions from '../common/TableRowActions';
 
 const DOC_TYPES = ['PO', 'GRN', 'WB', 'INV'] as const;
 
@@ -15,6 +16,9 @@ export default function AdminRetentionPage() {
   const [types, setTypes] = useState<string[]>(['INV']);
   const [autoArchive, setAutoArchive] = useState(false);
   const [legalHold, setLegalHold] = useState(true);
+  const [editPolicy, setEditPolicy] = useState<RetentionPolicy | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editDays, setEditDays] = useState(365);
 
   const dashQ = useQuery({ queryKey: ['retention', 'dashboard'], queryFn: () => retentionService.dashboard() });
   const polQ = useQuery({ queryKey: ['retention', 'policies'], queryFn: () => retentionService.listPolicies() });
@@ -65,6 +69,20 @@ export default function AdminRetentionPage() {
     mutationFn: (id: string) => retentionService.updatePolicy(id, { is_active: false }),
     onSuccess: async () => {
       toast.success('Policy disabled');
+      await qc.invalidateQueries({ queryKey: ['retention'] });
+    },
+    onError: (e) => toast.error(extractApiError(e, 'Update failed')),
+  });
+
+  const updatePolicyM = useMutation({
+    mutationFn: () =>
+      retentionService.updatePolicy(editPolicy!.id, {
+        policy_name: editName.trim(),
+        retention_days: editDays,
+      }),
+    onSuccess: async () => {
+      toast.success('Policy updated');
+      setEditPolicy(null);
       await qc.invalidateQueries({ queryKey: ['retention'] });
     },
     onError: (e) => toast.error(extractApiError(e, 'Update failed')),
@@ -165,25 +183,20 @@ export default function AdminRetentionPage() {
                       {p.is_active ? 'Active' : 'Inactive'}
                     </span>
                   </td>
-                  <td className="table-cell text-right space-x-2">
-                    <button
-                      type="button"
-                      disabled={applyM.isPending || !p.is_active}
-                      onClick={() => applyM.mutate(p.id)}
-                      className="text-xs font-bold text-ultrion-accent hover:underline disabled:opacity-40"
-                    >
-                      Apply
-                    </button>
-                    {p.is_active && (
-                      <button
-                        type="button"
-                        disabled={disableM.isPending}
-                        onClick={() => disableM.mutate(p.id)}
-                        className="text-xs font-bold text-ultrion-text-muted hover:underline disabled:opacity-40"
-                      >
-                        Disable
-                      </button>
-                    )}
+                  <td className="table-cell text-right">
+                    <TableRowActions
+                      onEdit={() => {
+                        setEditPolicy(p);
+                        setEditName(p.policy_name);
+                        setEditDays(p.retention_days);
+                      }}
+                      onDelete={() => {
+                        if (!window.confirm(`Disable policy "${p.policy_name}"?`)) return;
+                        disableM.mutate(p.id);
+                      }}
+                      deleteLabel="Disable"
+                      disableDelete={!p.is_active}
+                    />
                   </td>
                 </tr>
               ))}
@@ -206,7 +219,6 @@ export default function AdminRetentionPage() {
                 <th className="table-header">File</th>
                 <th className="table-header">Transaction</th>
                 <th className="table-header">Archived</th>
-                <th className="table-header">Restore</th>
                 <th className="table-header text-right">Actions</th>
               </tr>
             </thead>
@@ -218,16 +230,14 @@ export default function AdminRetentionPage() {
                   <td className="table-cell text-xs text-ultrion-text-secondary">
                     {a.archived_at ? new Date(a.archived_at).toLocaleString() : '—'}
                   </td>
-                  <td className="table-cell text-xs">{a.restore_available ? 'Available' : 'Restored'}</td>
                   <td className="table-cell text-right">
-                    <button
-                      type="button"
-                      disabled={!a.restore_available || restoreM.isPending}
-                      onClick={() => restoreM.mutate(a.id)}
-                      className="text-xs font-bold text-ultrion-accent hover:underline disabled:opacity-40"
-                    >
-                      Restore
-                    </button>
+                    <TableRowActions
+                      editLabel="Restore"
+                      onEdit={() => restoreM.mutate(a.id)}
+                      onDelete={() => {}}
+                      hideDelete
+                      disableEdit={!a.restore_available || restoreM.isPending}
+                    />
                   </td>
                 </tr>
               ))}
@@ -300,6 +310,45 @@ export default function AdminRetentionPage() {
                 className="px-4 py-2 rounded-xl bg-ultrion-navy text-white text-sm font-bold disabled:opacity-40"
               >
                 {createM.isPending ? <Loader2 className="animate-spin inline" size={16} /> : null}
+                Save
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {editPolicy && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-ultrion-navy/70 backdrop-blur-sm">
+          <div className="bg-white w-full max-w-md rounded-2xl border border-ultrion-border shadow-xl p-6 space-y-4">
+            <h3 className="text-lg font-semibold">Edit policy</h3>
+            <div>
+              <label className="text-[10px] font-bold text-ultrion-text-muted uppercase">Policy name</label>
+              <input
+                className="mt-2 w-full h-11 rounded-xl border border-ultrion-border bg-ultrion-bg px-3 text-sm"
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="text-[10px] font-bold text-ultrion-text-muted uppercase">Retention days</label>
+              <input
+                type="number"
+                min={1}
+                className="mt-2 w-full h-11 rounded-xl border border-ultrion-border bg-ultrion-bg px-3 text-sm"
+                value={editDays}
+                onChange={(e) => setEditDays(Number(e.target.value))}
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setEditPolicy(null)} className="px-4 py-2 rounded-xl border text-sm font-bold">
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={updatePolicyM.isPending || !editName.trim()}
+                onClick={() => updatePolicyM.mutate()}
+                className="px-4 py-2 rounded-xl bg-ultrion-navy text-white text-sm font-bold disabled:opacity-40"
+              >
                 Save
               </button>
             </div>

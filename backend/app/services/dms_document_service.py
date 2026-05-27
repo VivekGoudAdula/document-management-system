@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import uuid
 from datetime import datetime, timezone
@@ -16,9 +17,14 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.core.config import settings
 from app.models.enterprise_document_model import build_repository_document_doc, serialize_repository_document
-from app.services.audit_logger import create_audit_log
+from app.core.audit_constants import dms_workflow_transaction_id
+from app.services.audit_service import AuditService
+from app.core.tenancy import apply_department_scope, user_company_oid, user_department_oid, user_role
+from app.services.access_control_service import AccessControlService, can_manage_all_documents, allowed_department_oids
+from app.models.user_model import EnterpriseRole, serialize_user
 from app.services.dms_access_service import DmsAccessService
-from app.models.user_model import serialize_user
+
+logger = logging.getLogger(__name__)
 
 ALLOWED_MIME = {
     "application/pdf": "pdf",
@@ -148,6 +154,7 @@ class DmsDocumentService:
         self.categories = db["document_categories"]
         self.departments = db["departments"]
         self.users = db["users"]
+        self.shares = db["document_shares"]
         self.access = DmsAccessService(db)
 
     async def _enrich(self, doc: dict[str, Any]) -> dict[str, Any]:
@@ -165,18 +172,24 @@ class DmsDocumentService:
             uploader_name=uname,
         )
 
+    async def _shared_view_granted(self, user: dict, row: dict[str, Any]) -> bool:
+        return await AccessControlService.has_document_share_grant(self.db, user=user, row=row, permission_required="view")
+
+    async def _shared_view_document_ids(self, user: dict) -> set[str]:
+        return await AccessControlService.shared_view_document_ids(self.db, user=user)
+
     async def _employee_can_view_row(self, user: dict, row: dict[str, Any]) -> bool:
-        if user.get("role") == "admin":
+        role = user_role(user)
+        if role in (EnterpriseRole.SUPER_ADMIN.value, EnterpriseRole.COMPANY_ADMIN.value):
+            if role == EnterpriseRole.COMPANY_ADMIN.value:
+                uc = user.get("company_id")
+                if not uc or str(row.get("company_id")) != str(uc):
+                    return False
             return True
-        uc = user.get("company_id")
-        if not uc or str(row.get("company_id")) != str(uc):
+        if await self._shared_view_granted(user, row):
+            return True
+        if not AccessControlService.can_access_document_row(user, row):
             return False
-        ud = (user.get("department") or "").strip()
-        if ud:
-            dept = await self.departments.find_one({"_id": row.get("department_id")})
-            name = ((dept or {}).get("name") or "").strip().lower()
-            if name != ud.lower():
-                return False
         return await self.access.can(
             user=user,
             company_id=row["company_id"],
@@ -207,31 +220,13 @@ class DmsDocumentService:
         page_size = min(max(page_size, 1), 100)
         skip = (page - 1) * page_size
 
-        match: dict[str, Any] = {"status": "active"}
-        if user.get("role") != "admin":
-            uc = user.get("company_id")
-            if uc:
-                cid = _oid(str(uc), label="company_id")
-                match["company_id"] = cid
-                ud = (user.get("department") or "").strip()
-                if ud:
-                    dept_ids: list[ObjectId] = []
-                    dept_filter = {
-                        "company_id": cid,
-                        "name": {"$regex": f"^{re.escape(ud)}$", "$options": "i"},
-                    }
-                    async for d in self.departments.find(dept_filter):
-                        dept_ids.append(d["_id"])
-                    if not dept_ids:
-                        return [], 0
-                    match["department_id"] = {"$in": dept_ids}
-            else:
-                return [], 0
-        elif company_id and str(company_id).strip():
+        match: dict[str, Any] = apply_department_scope(user, {"status": "active"})
+        role = user_role(user)
+        if role == EnterpriseRole.SUPER_ADMIN.value and company_id and str(company_id).strip():
             match["company_id"] = _oid(str(company_id), label="company_id")
 
         if department_id and str(department_id).strip():
-            match["department_id"] = _oid(str(department_id), label="department_id")
+            match = AccessControlService.apply_department_query_param(user, match, department_id)
         if category_id and str(category_id).strip():
             match["category_id"] = _oid(str(category_id), label="category_id")
         if document_type_id and str(document_type_id).strip():
@@ -262,6 +257,23 @@ class DmsDocumentService:
                 {"original_name": {"$regex": rx, "$options": "i"}},
             ]
 
+        # Shared-document visibility: department isolation must be bypassed when `document_shares` grants access.
+        if user_role(user) not in (EnterpriseRole.SUPER_ADMIN.value, EnterpriseRole.COMPANY_ADMIN.value):
+            shared_ids = await self._shared_view_document_ids(user)
+            if shared_ids:
+                shared_oids: list[ObjectId] = []
+                for sid in shared_ids:
+                    try:
+                        shared_oids.append(ObjectId(sid))
+                    except Exception:
+                        continue
+                if shared_oids:
+                    shared_match = dict(match)
+                    if not (department_id and str(department_id).strip()):
+                        shared_match.pop("department_id", None)
+                    shared_match["_id"] = {"$in": shared_oids}
+                    match = {"$or": [match, shared_match]}
+
         total = await self.docs.count_documents(match)
         cur = self.docs.find(match).sort("_id", -1).skip(skip).limit(page_size)
         rows = [d async for d in cur]
@@ -276,8 +288,24 @@ class DmsDocumentService:
         if row is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
         if not await self._can_read_doc(user, row):
+            await self._log_access_denied(user, row, document_id, action="view")
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
         return await self._enrich(row)
+
+    async def _log_access_denied(self, user: dict, row: dict[str, Any], document_id: str, *, action: str) -> None:
+        await AuditService.log_event(
+            self.db,
+            event_type="security_access_denied",
+            performed_by=serialize_user(user) if user else None,
+            company_id=row.get("company_id"),
+            department_id=row.get("department_id"),
+            document_id=document_id,
+            entity_type="document",
+            entity_id=document_id,
+            metadata={"action": action, "reason": "insufficient_permissions"},
+            status="failed",
+            message=f"Access denied — {action}",
+        )
 
     async def get_raw_document(self, document_id: str, user: dict) -> tuple[dict, Path]:
         oid = _oid(document_id, label="document_id")
@@ -285,8 +313,17 @@ class DmsDocumentService:
         if row is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
         if not await self._can_read_doc(user, row):
+            await self._log_access_denied(user, row, document_id, action="download_or_preview")
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
-        path = _resolved_file_path(row["file_path"])
+        from app.services.document_version_service import DocumentVersionService
+
+        vs = DocumentVersionService(self.db)
+        await vs.migrate_document_to_versions(row)
+        row = await self.docs.find_one({"_id": oid}) or row
+        ver = await vs.get_latest_version_row(oid)
+        if ver is None or not ver.get("file_path"):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document file not found")
+        path = _resolved_file_path(ver["file_path"])
         if not path.is_file():
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File missing on disk")
         return row, path
@@ -295,7 +332,7 @@ class DmsDocumentService:
         self,
         *,
         user: dict,
-        company_id: str,
+        company_id: str | None,
         department_id: str,
         category_id: str,
         document_type_id: str,
@@ -304,11 +341,20 @@ class DmsDocumentService:
         metadata_values: str | dict[str, Any],
         file: UploadFile,
     ) -> dict[str, Any]:
-        role = user.get("role") or ""
-        if role not in ("admin", "employee"):
+        role = user_role(user)
+        if role not in (
+            EnterpriseRole.SUPER_ADMIN.value,
+            EnterpriseRole.COMPANY_ADMIN.value,
+            EnterpriseRole.DEPARTMENT_POC.value,
+            EnterpriseRole.EMPLOYEE.value,
+        ):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient permissions")
 
-        cid = _oid(company_id, label="company_id")
+        cid = user_company_oid(user)
+        if role == EnterpriseRole.SUPER_ADMIN.value and company_id and str(company_id).strip():
+            cid = _oid(company_id, label="company_id")
+        if cid is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Company is required")
         did = _oid(department_id, label="department_id")
         cat = _oid(category_id, label="category_id")
         tid = _oid(document_type_id, label="document_type_id")
@@ -316,16 +362,17 @@ class DmsDocumentService:
         if not await self.access.can(user=user, company_id=cid, department_id=did, permission="upload"):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Upload not permitted")
 
-        if role == "employee":
-            ud = (user.get("department") or "").strip()
-            if ud:
-                dept_row = await self.departments.find_one({"_id": did})
-                dname = ((dept_row or {}).get("name") or "").strip().lower()
-                if dname != ud.lower():
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="You may only upload into your assigned department",
-                    )
+        if not AccessControlService.can_access_department(user, did):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Upload not permitted for this department")
+        if role in (EnterpriseRole.EMPLOYEE.value, EnterpriseRole.DEPARTMENT_POC.value) and not can_manage_all_documents(
+            user
+        ):
+            assigned = user_department_oid(user)
+            if assigned is None or assigned != did:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You may only upload into your assigned department",
+                )
 
         typ = await self.types.find_one({"_id": tid, "is_active": True, "company_id": cid})
         if typ is None:
@@ -346,23 +393,6 @@ class DmsDocumentService:
                 detail=f"File extension .{ext} not allowed for this document type",
             )
 
-        data = await file.read()
-        size = len(data)
-        if size <= 0:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty file")
-        if size > settings.MAX_UPLOAD_BYTES:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File exceeds maximum size of 25MB")
-
-        ext_dot = Path(original).suffix.lower()
-        if not ext_dot:
-            ext_dot = f".{ext}"
-        stored_name = f"{uuid.uuid4().hex}{ext_dot}"
-        relative = f"{settings.UPLOAD_DIR}/repository/{stored_name}".replace("\\", "/")
-        dest_dir = settings.upload_root / "repository"
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = dest_dir / stored_name
-        dest.write_bytes(data)
-
         uid = _oid(user["id"], label="user id")
         rpid = typ.get("retention_policy_id")
         rp_oid: ObjectId | None = None
@@ -382,36 +412,393 @@ class DmsDocumentService:
             title=title or original,
             description=description,
             metadata_values=clean_meta,
-            file_name=stored_name,
+            file_name="pending",
             original_name=original,
-            file_path=relative.replace("\\", "/"),
-            file_size=size,
+            file_path="",
+            file_size=0,
             mime_type=mime,
             uploaded_by=uid,
             retention_policy_id=rp_oid,
         )
+        doc["current_version"] = 0
+        doc["created_by"] = uid
         ins = await self.docs.insert_one(doc)
         created = await self.docs.find_one({"_id": ins.inserted_id})
 
+        from app.services.document_version_service import DocumentVersionService
+
+        vs = DocumentVersionService(self.db)
+        await vs.create_initial_version(
+            master=created or doc,
+            file=file,
+            user=user,
+            metadata_values=clean_meta,
+            change_summary="Initial upload",
+        )
+        created = await self.docs.find_one({"_id": ins.inserted_id})
+
         u = serialize_user(user)
-        await create_audit_log(
+        doc_id = str(ins.inserted_id)
+        ext_label = Path(original).suffix.lstrip(".").lower() or ext
+        size = int((created or {}).get("file_size") or 0)
+        await AuditService.log_event(
             self.db,
-            event_type="document_upload",
-            entity_type="dms_document",
-            entity_id=str(ins.inserted_id),
-            transaction_id=None,
-            user=u,
-            metadata={"title": created.get("title"), "document_type_id": str(tid)},
+            event_type="document_uploaded",
+            performed_by=u,
+            company_id=cid,
+            department_id=did,
+            document_id=doc_id,
+            document_type_id=str(tid),
+            entity_type="document",
+            entity_id=doc_id,
+            transaction_id=dms_workflow_transaction_id(doc_id),
+            target_entity={
+                "entity_type": "document",
+                "entity_id": doc_id,
+                "entity_name": (created or {}).get("title") or original,
+            },
+            metadata={
+                "file_name": original,
+                "extension": ext_label,
+                "file_size": size,
+                "version_number": 1,
+                "document_type_id": str(tid),
+            },
+            message="Document uploaded successfully",
+        )
+        await AuditService.log_event(
+            self.db,
+            event_type="document_version_uploaded",
+            performed_by=u,
+            company_id=cid,
+            department_id=did,
+            document_id=doc_id,
+            document_type_id=str(tid),
+            entity_type="document",
+            entity_id=doc_id,
+            transaction_id=dms_workflow_transaction_id(doc_id),
+            target_entity={
+                "entity_type": "document",
+                "entity_id": doc_id,
+                "entity_name": (created or {}).get("title") or original,
+            },
+            metadata={"version_number": 1, "change_summary": "Initial upload"},
+            message="Uploaded version 1",
         )
 
+        from app.services.workflow_service import WorkflowService
+
+        fresh_typ = await self.types.find_one({"_id": tid}) or typ
         try:
-            from app.services.workflow_service import WorkflowService
+            await WorkflowService(self.db).try_auto_start_for_dms_document(ins.inserted_id, u, fresh_typ)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Workflow auto-start failed for document %s", ins.inserted_id)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Document was saved but the approval workflow could not start. Check workflow approvers and try again.",
+            ) from exc
 
-            await WorkflowService(self.db).try_auto_start_for_dms_document(ins.inserted_id, u, typ)
-        except Exception:
-            pass
+        created = await self.docs.find_one({"_id": ins.inserted_id})
+        return await self._enrich(created or {})
 
-        return await self._enrich(created)
+    async def start_workflow_for_document(self, document_id: str, user: dict) -> dict[str, Any]:
+        """Start approval workflow on an existing document (e.g. after a failed silent start)."""
+        oid = _oid(document_id, label="document_id")
+        row = await self.docs.find_one({"_id": oid, "status": "active"})
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+        if not await self._can_read_doc(user, row):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+        ws = (row.get("workflow_status") or "none").lower()
+        if ws not in ("none", ""):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Workflow already active (status: {ws})",
+            )
+        typ = await self.types.find_one({"_id": row.get("document_type_id")})
+        if typ is None or not typ.get("workflow_required"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This document type does not require workflow approval",
+            )
+        from app.services.workflow_service import WorkflowService
+
+        u = serialize_user(user)
+        await WorkflowService(self.db).try_auto_start_for_dms_document(oid, u, typ)
+        fresh = await self.docs.find_one({"_id": oid})
+        return await self._enrich(fresh or {})
+
+    def _can_edit_document(self, *, user: dict, row: dict[str, Any]) -> bool:
+        role = user_role(user)
+        if role in (EnterpriseRole.SUPER_ADMIN.value, EnterpriseRole.COMPANY_ADMIN.value):
+            return True
+        if role == EnterpriseRole.DEPARTMENT_POC.value:
+            return bool(row.get("department_id")) and row.get("department_id") == user.get("department_id")
+        uid = user.get("id") or user.get("_id") or ""
+        return bool(uid) and str(row.get("uploaded_by")) == str(uid)
+
+    async def _can_edit_document_async(self, *, user: dict, row: dict[str, Any]) -> bool:
+        if self._can_edit_document(user=user, row=row):
+            return True
+        return await AccessControlService.has_document_share_grant(
+            self.db, user=user, row=row, permission_required="edit"
+        )
+
+    def _can_delete_or_share_document(self, *, user: dict, row: dict[str, Any]) -> bool:
+        role = user_role(user)
+        if role in (EnterpriseRole.SUPER_ADMIN.value, EnterpriseRole.COMPANY_ADMIN.value):
+            return True
+        if role == EnterpriseRole.DEPARTMENT_POC.value:
+            return AccessControlService.can_access_department(user, row.get("department_id"))
+        return False
+
+    async def edit_document(
+        self,
+        document_id: str,
+        *,
+        actor: dict,
+        payload: dict[str, Any],
+        file: UploadFile | None = None,
+    ) -> dict[str, Any]:
+        oid = _oid(document_id, label="document_id")
+        row = await self.docs.find_one({"_id": oid, "status": "active"})
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+        if not await self._can_read_doc(actor, row):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+        if not await self._can_edit_document_async(user=actor, row=row):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Edit not permitted")
+
+        if file is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="To replace the file, use Upload New Version from the document workspace",
+            )
+
+        now = datetime.now(timezone.utc)
+        title = payload.get("title", row.get("title") or row.get("original_name") or "")
+        description = payload.get("description", row.get("description") or "")
+        tags_payload = payload.get("tags", row.get("tags") or [])
+        tags: list[str]
+        if isinstance(tags_payload, list):
+            tags = [str(t).strip() for t in tags_payload if str(t).strip()]
+        elif isinstance(tags_payload, str):
+            tags = [t.strip() for t in tags_payload.split(",") if t.strip()]
+        else:
+            tags = list(row.get("tags") or [])
+
+        new_category_id = payload.get("category_id") or str(row.get("category_id"))
+        new_document_type_id = payload.get("document_type_id") or str(row.get("document_type_id"))
+        cat_oid = _oid(str(new_category_id), label="category_id")
+        typ_oid = _oid(str(new_document_type_id), label="document_type_id")
+
+        cat = await self.categories.find_one({"_id": cat_oid, "company_id": row.get("company_id")})
+        if cat is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid category")
+        new_department_id = cat.get("department_id")
+
+        typ = await self.types.find_one(
+            {
+                "_id": typ_oid,
+                "company_id": row.get("company_id"),
+                "department_id": new_department_id,
+                "category_id": cat_oid,
+                "is_active": True,
+            },
+        )
+        if typ is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid document type for category/department")
+
+        # Validate metadata against the selected document type schema.
+        metadata_values = payload.get("metadata_values", row.get("metadata_values") or {})
+        mv = metadata_values if isinstance(metadata_values, dict) else {}
+        clean_meta = _validate_metadata(typ.get("metadata_schema") or [], mv)
+
+        allowed_exts = [str(x).lower().lstrip(".") for x in (typ.get("allowed_extensions") or [])]
+        ext = Path(row.get("original_name") or "").suffix.lower().lstrip(".")
+        if allowed_exts and ext and ext.lower() not in allowed_exts:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="New document type not compatible with existing file extension",
+            )
+
+        changed_fields: list[dict[str, Any]] = []
+        if (row.get("title") or "") != title:
+            changed_fields.append({"field": "title", "old": row.get("title") or "", "new": title})
+        if (row.get("description") or "") != description:
+            changed_fields.append({"field": "description", "old": row.get("description") or "", "new": description})
+        if list(row.get("tags") or []) != tags:
+            changed_fields.append({"field": "tags", "old": list(row.get("tags") or []), "new": tags})
+
+        old_meta = row.get("metadata_values") or {}
+        keys = set(old_meta.keys()) | set(clean_meta.keys())
+        for k in sorted(keys):
+            if old_meta.get(k) != clean_meta.get(k):
+                changed_fields.append({"field": k, "old": old_meta.get(k), "new": clean_meta.get(k)})
+
+        if str(row.get("category_id")) != str(cat_oid):
+            changed_fields.append({"field": "category_id", "old": str(row.get("category_id")), "new": str(cat_oid)})
+        if str(row.get("document_type_id")) != str(typ_oid):
+            changed_fields.append({"field": "document_type_id", "old": str(row.get("document_type_id")), "new": str(typ_oid)})
+
+        set_fields: dict[str, Any] = {
+            "title": title,
+            "description": description,
+            "tags": tags,
+            "metadata_values": clean_meta,
+            "category_id": cat_oid,
+            "department_id": new_department_id,
+            "document_type_id": typ_oid,
+            "updated_at": now,
+        }
+
+        await self.docs.update_one({"_id": oid}, {"$set": set_fields})
+
+        from app.services.document_version_service import DocumentVersionService
+
+        vs = DocumentVersionService(self.db)
+        latest = await vs.get_latest_version_row(oid)
+        if latest:
+            await self.versions_update_metadata(latest["_id"], clean_meta)
+
+        updated = await self.docs.find_one({"_id": oid})
+
+        actor_snap = serialize_user(actor)
+        doc_id = str(oid)
+        target = {"entity_type": "document", "entity_id": doc_id, "entity_name": title}
+        txn = dms_workflow_transaction_id(doc_id)
+
+        if changed_fields:
+            await AuditService.log_event(
+                self.db,
+                event_type="document_metadata_updated",
+                performed_by=actor_snap,
+                company_id=row.get("company_id"),
+                department_id=new_department_id,
+                document_id=doc_id,
+                document_type_id=str(typ_oid),
+                entity_type="document",
+                entity_id=doc_id,
+                transaction_id=txn,
+                target_entity=target,
+                metadata={"changed_fields": changed_fields, "old_values": old_meta, "new_values": clean_meta},
+                message="Document metadata updated",
+            )
+
+        return await self._enrich(updated or {})
+
+    async def versions_update_metadata(self, version_oid: ObjectId, metadata: dict[str, Any]) -> None:
+        await self.db["document_versions"].update_one(
+            {"_id": version_oid},
+            {"$set": {"metadata_values": metadata}},
+        )
+
+    async def share_document(self, document_id: str, *, actor: dict, payload: dict[str, Any]) -> None:
+        oid = _oid(document_id, label="document_id")
+        row = await self.docs.find_one({"_id": oid, "status": "active"})
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+        if not await self._can_read_doc(actor, row):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+        if not self._can_delete_or_share_document(user=actor, row=row):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Share not permitted")
+
+        share_type = payload.get("share_type") or "user"
+        permission = (payload.get("permission") or "view").lower()
+        expires_at_raw = payload.get("expires_at")
+
+        expires_at = None
+        if expires_at_raw:
+            # Accept YYYY-MM-DD from UI.
+            try:
+                if isinstance(expires_at_raw, str):
+                    d = expires_at_raw.strip()
+                    y, m, dd = d.split("-")
+                    expires_at = datetime(int(y), int(m), int(dd), 23, 59, 59, 999999, tzinfo=timezone.utc)
+                else:
+                    expires_at = expires_at_raw
+            except Exception:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid expires_at")
+
+        shared_by = actor.get("id") or actor.get("_id") or ""
+        if not shared_by:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid actor")
+
+        shared_user_id = None
+        shared_department_id = None
+        if share_type == "user":
+            suid = payload.get("shared_user_id")
+            if not suid:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="shared_user_id is required")
+            suid_oid = _oid(str(suid), label="shared_user_id")
+            su_row = await self.users.find_one({"_id": suid_oid, "company_id": row.get("company_id")})
+            if su_row is None:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="User not in company")
+            shared_user_id = str(suid_oid)
+        elif share_type == "department":
+            sdid = payload.get("shared_department_id")
+            if not sdid:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="shared_department_id is required")
+            sd_oid = _oid(str(sdid), label="shared_department_id")
+            sd_row = await self.departments.find_one({"_id": sd_oid, "company_id": row.get("company_id")})
+            if sd_row is None:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Department not in company")
+            shared_department_id = str(sd_oid)
+        else:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid share_type")
+
+        doc_id = str(oid)
+        share_target_label = ""
+        if shared_user_id:
+            su = await self.users.find_one({"_id": _oid(shared_user_id, label="shared_user_id")})
+            share_target_label = (su or {}).get("full_name") or (su or {}).get("email") or "User"
+        elif shared_department_id:
+            sd = await self.departments.find_one({"_id": _oid(shared_department_id, label="shared_department_id")})
+            share_target_label = (sd or {}).get("name") or "Department"
+
+        await self.shares.insert_one(
+            {
+                "document_id": doc_id,
+                "shared_by": str(shared_by),
+                "shared_with_user_id": shared_user_id,
+                "shared_with_department_id": shared_department_id,
+                "permission": permission,
+                "expires_at": expires_at,
+                "created_at": datetime.now(timezone.utc),
+            },
+        )
+
+        actor_snap = serialize_user(actor)
+        doc_title = row.get("title") or row.get("original_name") or "Document"
+        actor_name = (actor_snap or {}).get("name") or "User"
+        share_msg = f"{actor_name} shared {doc_title}"
+        if share_target_label:
+            share_msg += f" with {share_target_label}"
+        await AuditService.log_event(
+            self.db,
+            event_type="document_shared",
+            performed_by=actor_snap,
+            company_id=row.get("company_id"),
+            department_id=row.get("department_id"),
+            document_id=doc_id,
+            document_type_id=str(row.get("document_type_id") or ""),
+            entity_type="document",
+            entity_id=doc_id,
+            transaction_id=dms_workflow_transaction_id(doc_id),
+            target_entity={"entity_type": "document", "entity_id": doc_id, "entity_name": doc_title},
+            metadata={
+                "shared_with_user_id": shared_user_id,
+                "shared_with_department_id": shared_department_id,
+                "shared_with_label": share_target_label,
+                "permission": permission,
+                "expires_at": expires_at.isoformat() if expires_at else None,
+            },
+            message=share_msg,
+        )
+
+        return
 
     async def delete_document(self, document_id: str, user: dict) -> None:
         oid = _oid(document_id, label="document_id")
@@ -419,36 +806,60 @@ class DmsDocumentService:
         if row is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
 
-        ok = await self.access.can(
-            user=user,
-            company_id=row["company_id"],
-            department_id=row["department_id"],
-            permission="delete",
-        )
-        if not ok:
+        role = user_role(user)
+        if role not in (
+            EnterpriseRole.SUPER_ADMIN.value,
+            EnterpriseRole.COMPANY_ADMIN.value,
+            EnterpriseRole.DEPARTMENT_POC.value,
+        ):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Delete not permitted")
+        if role == EnterpriseRole.COMPANY_ADMIN.value:
+            if user.get("company_id") is None or str(user.get("company_id")) != str(row.get("company_id")):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Delete not permitted")
+        if role == EnterpriseRole.DEPARTMENT_POC.value:
+            if not AccessControlService.can_access_department(user, row.get("department_id")):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Delete not permitted")
 
         if row.get("legal_hold"):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Document is under legal hold")
 
-        path = _resolved_file_path(row["file_path"])
         now = datetime.now(timezone.utc)
         await self.docs.update_one(
             {"_id": oid},
-            {"$set": {"status": "deleted", "lifecycle_status": "deleted", "updated_at": now}},
+            {
+                "$set": {
+                    "status": "deleted",
+                    "lifecycle_status": "deleted",
+                    "updated_at": now,
+                    "is_deleted": True,
+                    "deleted_at": now,
+                    "deleted_by": user.get("id") or user.get("_id"),
+                }
+            },
         )
-        try:
-            if path.is_file():
-                path.unlink()
-        except OSError:
-            pass
 
-        await create_audit_log(
+        u = serialize_user(user)
+        doc_id = str(oid)
+        await AuditService.log_event(
             self.db,
-            event_type="document_delete",
-            entity_type="dms_document",
-            entity_id=str(oid),
-            transaction_id=None,
-            user=serialize_user(user),
-            metadata={"original_name": row.get("original_name")},
+            event_type="document_deleted",
+            performed_by=u,
+            company_id=row.get("company_id"),
+            department_id=row.get("department_id"),
+            document_id=doc_id,
+            document_type_id=str(row.get("document_type_id") or ""),
+            entity_type="document",
+            entity_id=doc_id,
+            transaction_id=dms_workflow_transaction_id(doc_id),
+            target_entity={
+                "entity_type": "document",
+                "entity_id": doc_id,
+                "entity_name": row.get("title") or row.get("original_name"),
+            },
+            metadata={
+                "original_name": row.get("original_name"),
+                "deleted_at": now.isoformat(),
+                "deleted_by": user.get("id") or user.get("_id"),
+            },
+            message="Document deleted",
         )

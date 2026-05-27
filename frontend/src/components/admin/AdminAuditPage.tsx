@@ -4,11 +4,10 @@ import {
   Activity,
   BarChart3,
   Download,
-  Eye,
   Loader2,
-  Search,
-  Shield,
-  Upload,
+  Pencil,
+  Share2,
+  Trash2,
   User,
   X,
 } from 'lucide-react';
@@ -27,30 +26,40 @@ import {
   YAxis,
 } from 'recharts';
 import { toast } from 'sonner';
-import { auditService, type AuditLogRow, type AuditTimelineItem } from '../../services/auditService';
+import { auditService, type AuditLogRow } from '../../services/auditService';
+import TableRowActions from '../common/TableRowActions';
+import AuditDetailModal from '../audit/AuditDetailModal';
+import AuditTimeline from '../audit/AuditTimeline';
+import DocumentActivityDrawer from '../audit/DocumentActivityDrawer';
+import { EVENT_CATEGORIES } from '../../lib/auditEventUi';
 import { extractApiError } from '../../lib/axios';
 
 const COLORS = ['#1e3a5f', '#2563eb', '#64748b', '#0d9488', '#b45309', '#991b1b', '#334155'];
 
 export default function AdminAuditPage() {
   const [page, setPage] = useState(1);
-  const [eventType, setEventType] = useState('');
-  const [transactionId, setTransactionId] = useState('');
+  const [eventCategory, setEventCategory] = useState('');
   const [status, setStatus] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
   const [detail, setDetail] = useState<AuditLogRow | null>(null);
   const [timelineTxn, setTimelineTxn] = useState<string | null>(null);
+  const [activityDocId, setActivityDocId] = useState<string | null>(null);
+
+  const filterParams = useMemo(
+    () => ({
+      event_category: eventCategory || undefined,
+      status: status || undefined,
+      date_from: dateFrom || undefined,
+      date_to: dateTo || undefined,
+    }),
+    [eventCategory, status, dateFrom, dateTo],
+  );
 
   const dashQ = useQuery({ queryKey: ['audit', 'dashboard'], queryFn: () => auditService.getDashboard() });
   const logsQ = useQuery({
-    queryKey: ['audit', 'logs', page, eventType, transactionId, status],
-    queryFn: () =>
-      auditService.getLogs({
-        page,
-        page_size: 20,
-        event_type: eventType || undefined,
-        transaction_id: transactionId.trim() || undefined,
-        status: status || undefined,
-      }),
+    queryKey: ['audit', 'logs', page, filterParams],
+    queryFn: () => auditService.getLogs({ page, page_size: 20, ...filterParams }),
   });
   const timelineQ = useQuery({
     queryKey: ['audit', 'timeline', timelineTxn],
@@ -63,25 +72,28 @@ export default function AdminAuditPage() {
     return rows.length ? rows : [{ name: 'No data', count: 1 }];
   }, [dashQ.data?.event_distribution]);
 
-  const exportCsv = async () => {
+  const exportFile = async (fmt: 'csv' | 'pdf') => {
     try {
-      const blob = await auditService.exportBlob(
-        {
-          event_type: eventType || undefined,
-          transaction_id: transactionId.trim() || undefined,
-          status: status || undefined,
-        },
-        'csv',
-      );
+      const blob = await auditService.exportBlob(filterParams, fmt);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'audit_export.csv';
+      a.download = fmt === 'pdf' ? 'audit_export.pdf' : 'audit_export.csv';
       a.click();
       URL.revokeObjectURL(url);
-      toast.success('Export ready');
+      toast.success(`Export (${fmt.toUpperCase()}) ready`);
     } catch (e) {
       toast.error(extractApiError(e, 'Export failed'));
+    }
+  };
+
+  const openTimeline = (row: AuditLogRow) => {
+    if (row.document_id) {
+      setActivityDocId(row.document_id);
+      return;
+    }
+    if (row.transaction_id) {
+      setTimelineTxn(row.transaction_id);
     }
   };
 
@@ -91,31 +103,45 @@ export default function AdminAuditPage() {
         <div>
           <h2 className="text-2xl font-semibold tracking-tight text-ultrion-text-primary">Audit trail</h2>
           <p className="text-sm text-ultrion-text-secondary mt-1">
-            Immutable governance log across procurement, workflows, and security.
+            Immutable governance log — append-only, compliance-grade activity across the platform.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={exportCsv}
-          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-ultrion-border bg-white text-sm font-bold text-ultrion-text-primary hover:border-ultrion-accent shrink-0"
-        >
-          <Download size={18} />
-          Export CSV
-        </button>
+        <div className="flex flex-wrap gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => exportFile('csv')}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-ultrion-border bg-white text-sm font-bold text-ultrion-text-primary hover:border-ultrion-accent"
+          >
+            <Download size={18} />
+            Export CSV
+          </button>
+          <button
+            type="button"
+            onClick={() => exportFile('pdf')}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-ultrion-border bg-ultrion-navy text-sm font-bold text-white hover:bg-ultrion-navy/90"
+          >
+            <Download size={18} />
+            Export PDF
+          </button>
+        </div>
       </header>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         {[
           { label: 'Total events', value: dashQ.data?.total_events ?? '—', icon: Activity },
-          { label: 'Upload actions', value: dashQ.data?.upload_actions ?? '—', icon: Upload },
-          { label: 'Approval actions', value: dashQ.data?.approval_actions ?? '—', icon: Shield },
-          { label: 'Security events', value: dashQ.data?.security_events ?? '—', icon: User },
+          { label: 'Downloads', value: dashQ.data?.download_actions ?? '—', icon: Download },
+          { label: 'Shares', value: dashQ.data?.share_actions ?? '—', icon: Share2 },
+          { label: 'Edited docs', value: dashQ.data?.edit_actions ?? '—', icon: Pencil },
+          { label: 'Deleted docs', value: dashQ.data?.delete_actions ?? '—', icon: Trash2 },
+          { label: 'Version uploads', value: dashQ.data?.version_upload_actions ?? '—', icon: Activity },
+          { label: 'Version restores', value: dashQ.data?.version_restore_actions ?? '—', icon: Activity },
+          { label: 'Failed access', value: dashQ.data?.failed_access_attempts ?? dashQ.data?.security_events ?? '—', icon: User },
         ].map((c) => (
           <div key={c.label} className="enterprise-card p-5">
             <div className="flex items-start justify-between gap-4">
               <div>
                 <p className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest">{c.label}</p>
-                <p className="text-3xl font-semibold text-ultrion-text-primary mt-2 tabular-nums">{c.value}</p>
+                <p className="text-2xl font-semibold text-ultrion-text-primary mt-2 tabular-nums">{c.value}</p>
               </div>
               <div className="w-10 h-10 rounded-xl bg-ultrion-bg border border-ultrion-border flex items-center justify-center text-ultrion-accent shrink-0">
                 <c.icon size={20} />
@@ -131,7 +157,7 @@ export default function AdminAuditPage() {
             <BarChart3 size={16} />
             Activity by day
           </h3>
-          <div className="h-[280px] w-full">
+          <div className="h-[260px] w-full">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={dashQ.data?.activity_by_day ?? []}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
@@ -145,10 +171,10 @@ export default function AdminAuditPage() {
         </div>
         <div className="enterprise-card p-6">
           <h3 className="text-sm font-bold text-ultrion-text-primary mb-4">Event distribution</h3>
-          <div className="h-[280px] w-full">
+          <div className="h-[260px] w-full">
             <ResponsiveContainer width="100%" height="100%">
               <PieChart>
-                <Pie data={pieData} dataKey="count" nameKey="name" cx="50%" cy="50%" outerRadius={100}>
+                <Pie data={pieData} dataKey="count" nameKey="name" cx="50%" cy="50%" outerRadius={90}>
                   {pieData.map((_, i) => (
                     <Cell key={i} fill={COLORS[i % COLORS.length]} />
                   ))}
@@ -161,32 +187,49 @@ export default function AdminAuditPage() {
         </div>
       </div>
 
-      <div className="enterprise-card p-5 flex flex-col lg:flex-row flex-wrap gap-4 lg:items-end">
-        <div className="flex-1 min-w-[180px]">
-          <label className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest">Event type</label>
-          <input
-            value={eventType}
+      <div className="enterprise-card p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div>
+          <label className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest">Event category</label>
+          <select
+            value={eventCategory}
             onChange={(e) => {
               setPage(1);
-              setEventType(e.target.value);
+              setEventCategory(e.target.value);
             }}
-            placeholder="e.g. document_upload"
-            className="mt-2 w-full h-11 rounded-xl border border-ultrion-border bg-ultrion-bg px-3 text-sm"
-          />
+            className="mt-2 w-full h-11 rounded-xl border border-ultrion-border bg-white px-3 text-sm"
+          >
+            {EVENT_CATEGORIES.map((c) => (
+              <option key={c.value || 'all'} value={c.value}>
+                {c.label}
+              </option>
+            ))}
+          </select>
         </div>
-        <div className="flex-1 min-w-[200px]">
-          <label className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest">Transaction (Mongo id)</label>
+        <div>
+          <label className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest">From</label>
           <input
-            value={transactionId}
+            type="date"
+            value={dateFrom}
             onChange={(e) => {
               setPage(1);
-              setTransactionId(e.target.value);
+              setDateFrom(e.target.value);
             }}
-            placeholder="Procurement ObjectId…"
-            className="mt-2 w-full h-11 rounded-xl border border-ultrion-border bg-ultrion-bg px-3 text-sm font-mono text-xs"
+            className="mt-2 w-full h-11 rounded-xl border border-ultrion-border bg-white px-3 text-sm"
           />
         </div>
-        <div className="w-full sm:w-40">
+        <div>
+          <label className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest">To</label>
+          <input
+            type="date"
+            value={dateTo}
+            onChange={(e) => {
+              setPage(1);
+              setDateTo(e.target.value);
+            }}
+            className="mt-2 w-full h-11 rounded-xl border border-ultrion-border bg-white px-3 text-sm"
+          />
+        </div>
+        <div>
           <label className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest">Status</label>
           <select
             value={status}
@@ -205,14 +248,14 @@ export default function AdminAuditPage() {
 
       <div className="enterprise-card overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full border-collapse min-w-[960px]">
+          <table className="w-full border-collapse min-w-[1100px]">
             <thead>
               <tr className="bg-ultrion-bg/50">
                 <th className="table-header">Timestamp</th>
                 <th className="table-header">Event</th>
                 <th className="table-header">User</th>
-                <th className="table-header">Entity</th>
-                <th className="table-header">Transaction</th>
+                <th className="table-header">Department</th>
+                <th className="table-header">Document</th>
                 <th className="table-header">Status</th>
                 <th className="table-header text-right">Actions</th>
               </tr>
@@ -232,44 +275,41 @@ export default function AdminAuditPage() {
                     <td className="table-cell text-xs text-ultrion-text-secondary whitespace-nowrap">
                       {row.timestamp ? format(new Date(row.timestamp), 'MMM d, yyyy HH:mm') : '—'}
                     </td>
-                    <td className="table-cell text-sm font-semibold">{row.event_type.replace(/_/g, ' ')}</td>
+                    <td className="table-cell">
+                      <div className="text-sm font-semibold">{(row.message || row.event_type).replace(/_/g, ' ')}</div>
+                      <div className="text-[10px] text-ultrion-text-muted uppercase">{row.event_category}</div>
+                    </td>
                     <td className="table-cell text-xs">
                       <div className="font-medium">{row.performed_by?.name || '—'}</div>
                       <div className="text-ultrion-text-muted">{row.performed_by?.role}</div>
                     </td>
-                    <td className="table-cell text-xs font-mono">
-                      {row.entity_type}
-                      {row.entity_id ? (
-                        <span className="text-ultrion-text-muted"> · {String(row.entity_id).slice(0, 8)}…</span>
-                      ) : null}
+                    <td className="table-cell text-xs font-mono text-ultrion-text-muted">
+                      {row.department_id ? `${String(row.department_id).slice(0, 8)}…` : '—'}
                     </td>
-                    <td className="table-cell text-xs font-mono">
-                      {row.transaction_id ? `${row.transaction_id.slice(0, 10)}…` : '—'}
+                    <td className="table-cell text-xs">
+                      <div className="truncate max-w-[140px]">{row.target_entity?.entity_name || '—'}</div>
+                      {row.document_id ? (
+                        <span className="font-mono text-[10px] text-ultrion-text-muted">{String(row.document_id).slice(0, 8)}…</span>
+                      ) : null}
                     </td>
                     <td className="table-cell">
                       <span className="text-[10px] font-bold uppercase px-2 py-1 rounded-md border border-ultrion-border bg-ultrion-bg">
                         {row.status}
                       </span>
                     </td>
-                    <td className="table-cell text-right space-x-2">
-                      <button
-                        type="button"
-                        onClick={() => setDetail(row)}
-                        className="text-xs font-bold text-ultrion-accent hover:underline inline-flex items-center gap-1"
-                      >
-                        <Eye size={14} />
-                        Details
-                      </button>
-                      {row.transaction_id ? (
-                        <button
-                          type="button"
-                          onClick={() => setTimelineTxn(row.transaction_id as string)}
-                          className="text-xs font-bold text-ultrion-navy hover:underline inline-flex items-center gap-1"
-                        >
-                          <Search size={14} />
-                          Timeline
-                        </button>
-                      ) : null}
+                    <td className="table-cell text-right">
+                      <div className="flex flex-col items-end gap-1">
+                        <TableRowActions editLabel="View" onEdit={() => setDetail(row)} onDelete={() => {}} hideDelete />
+                        {(row.document_id || row.transaction_id) && (
+                          <button
+                            type="button"
+                            onClick={() => openTimeline(row)}
+                            className="text-[10px] font-bold text-ultrion-navy hover:underline"
+                          >
+                            Timeline
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -301,33 +341,7 @@ export default function AdminAuditPage() {
         </div>
       </div>
 
-      {detail && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-ultrion-navy/70 backdrop-blur-sm">
-          <div className="bg-white w-full max-w-lg max-h-[85vh] rounded-2xl border border-ultrion-border shadow-xl flex flex-col overflow-hidden">
-            <div className="px-5 py-4 border-b border-ultrion-border flex justify-between items-center">
-              <h3 className="text-lg font-semibold">Audit detail</h3>
-              <button type="button" onClick={() => setDetail(null)} className="p-2 text-ultrion-text-muted hover:bg-ultrion-bg rounded-lg">
-                <X size={20} />
-              </button>
-            </div>
-            <div className="p-5 overflow-y-auto space-y-3 text-sm">
-              <p>
-                <span className="text-ultrion-text-muted">Event:</span> <span className="font-bold">{detail.event_type}</span>
-              </p>
-              <p>
-                <span className="text-ultrion-text-muted">Entity:</span> {detail.entity_type} / {detail.entity_id || '—'}
-              </p>
-              <p>
-                <span className="text-ultrion-text-muted">Transaction:</span>{' '}
-                <span className="font-mono text-xs">{detail.transaction_id || '—'}</span>
-              </p>
-              <pre className="text-xs bg-ultrion-bg rounded-xl p-3 border border-ultrion-border overflow-x-auto">
-                {JSON.stringify(detail.metadata, null, 2)}
-              </pre>
-            </div>
-          </div>
-        </div>
-      )}
+      <AuditDetailModal row={detail} onClose={() => setDetail(null)} />
 
       {timelineTxn && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-ultrion-navy/70 backdrop-blur-sm">
@@ -335,37 +349,26 @@ export default function AdminAuditPage() {
             <div className="px-5 py-4 border-b border-ultrion-border flex justify-between items-center shrink-0">
               <div>
                 <h3 className="text-lg font-semibold">Forensic timeline</h3>
-                <p className="text-xs text-ultrion-text-muted mt-0.5 font-mono">{timelineQ.data?.public_transaction_id || timelineTxn}</p>
+                <p className="text-xs text-ultrion-text-muted mt-0.5 font-mono">
+                  {timelineQ.data?.public_transaction_id || timelineQ.data?.document_title || timelineTxn}
+                </p>
               </div>
               <button type="button" onClick={() => setTimelineTxn(null)} className="p-2 rounded-lg hover:bg-ultrion-bg">
                 <X size={20} />
               </button>
             </div>
-            <div className="flex-1 overflow-y-auto p-5 space-y-4">
-              {timelineQ.isLoading && (
-                <p className="text-sm text-ultrion-text-muted flex items-center gap-2 py-8">
-                  <Loader2 className="animate-spin" size={18} />
-                  Building timeline…
-                </p>
-              )}
-              {!timelineQ.isLoading &&
-                (timelineQ.data?.items ?? []).map((item: AuditTimelineItem, idx: number) => (
-                  <div key={idx} className="relative pl-6 border-l border-ultrion-border">
-                    <span className="absolute -left-[5px] top-1.5 w-2.5 h-2.5 rounded-full border-2 border-white bg-ultrion-accent shadow" />
-                    <p className="text-[10px] font-bold text-ultrion-text-muted uppercase">{item.source}</p>
-                    <p className="text-sm font-bold text-ultrion-text-primary">{item.label}</p>
-                    <p className="text-xs text-ultrion-text-secondary">
-                      {item.timestamp ? format(new Date(item.timestamp), 'MMM d, yyyy HH:mm:ss') : '—'}
-                    </p>
-                    {Object.keys(item.metadata || {}).length > 0 && (
-                      <p className="text-[11px] text-ultrion-text-muted mt-1">{JSON.stringify(item.metadata)}</p>
-                    )}
-                  </div>
-                ))}
+            <div className="flex-1 overflow-y-auto p-5">
+              <AuditTimeline items={timelineQ.data?.items ?? []} loading={timelineQ.isLoading} />
             </div>
           </div>
         </div>
       )}
+
+      <DocumentActivityDrawer
+        isOpen={Boolean(activityDocId)}
+        documentId={activityDocId}
+        onClose={() => setActivityDocId(null)}
+      />
     </div>
   );
 }

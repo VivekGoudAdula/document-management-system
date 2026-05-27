@@ -12,10 +12,12 @@ from app.routes import (
     auth_routes,
     dms_admin_routes,
     dms_repository_routes,
+    document_version_routes,
     document_routes,
     employee_routes,
     procurement_routes,
     retention_routes,
+    super_admin_routes,
     transaction_routes,
     workflow_routes,
 )
@@ -77,11 +79,13 @@ async def health():
 
 
 app.include_router(auth_routes.router)
+app.include_router(super_admin_routes.router)
 app.include_router(admin_routes.router)
 app.include_router(transaction_routes.router)
 app.include_router(document_routes.router)
 app.include_router(dms_admin_routes.router)
 app.include_router(dms_repository_routes.router)
+app.include_router(document_version_routes.router)
 app.include_router(procurement_routes.router)
 app.include_router(workflow_routes.router)
 app.include_router(audit_routes.router)

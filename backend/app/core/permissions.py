@@ -1,34 +1,57 @@
-"""Role → permission strings for JWT and authorization hints (two-role enterprise model)."""
+"""Role → permission strings for JWT and authorization hints."""
 
 from typing import FrozenSet
 
+from app.models.user_model import EnterpriseRole, normalize_role
+
 ROLE_PERMISSIONS: dict[str, FrozenSet[str]] = {
-    "admin": frozenset(
+    EnterpriseRole.SUPER_ADMIN.value: frozenset(
+        {
+            "platform:manage",
+            "companies:manage",
+            "company_admins:manage",
+            "analytics:platform",
+            "monitoring:system",
+            "settings:platform",
+        }
+    ),
+    EnterpriseRole.COMPANY_ADMIN.value: frozenset(
         {
             "users:manage",
             "users:read",
-            "procurement:all",
-            "documents:all",
+            "departments:manage",
+            "documents:company",
             "workflows:configure",
             "retention:manage",
-            "audit:read",
-            "analytics:system",
-            "settings:system",
-            "companies:manage",
+            "audit:company",
+            "analytics:company",
+            "settings:company",
+            "categories:manage",
+            "document_types:manage",
         }
     ),
-    "employee": frozenset(
+    EnterpriseRole.DEPARTMENT_POC.value: frozenset(
         {
-            "procurement:assigned",
+            "users:department",
+            "documents:department",
+            "workflows:approve",
+            "audit:department",
+            "analytics:department",
+            "profile:self",
+        }
+    ),
+    EnterpriseRole.EMPLOYEE.value: frozenset(
+        {
             "documents:assigned",
             "workflows:participate",
             "ai:search",
             "profile:self",
+            "audit:own",
         }
     ),
 }
 
 
 def permissions_for_role(role: str) -> list[str]:
-    r = role if role in ROLE_PERMISSIONS else "employee"
+    r = normalize_role(role)
     return sorted(ROLE_PERMISSIONS.get(r, frozenset()))

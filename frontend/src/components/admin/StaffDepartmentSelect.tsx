@@ -7,17 +7,29 @@ import { cn } from '../../lib/utils';
 type Props = {
   id: string;
   companyId: string | null | undefined;
-  value: string;
-  onChange: (value: string) => void;
+  /** Selected department Mongo id. */
+  departmentId: string;
+  /** Fallback label when editing legacy users (name only, no id yet). */
+  legacyDepartmentName?: string;
+  onChange: (departmentId: string, departmentName: string) => void;
   className: string;
   disabled?: boolean;
   'aria-invalid'?: boolean | 'true' | 'false';
 };
 
 /**
- * Department names from DMS config for one company (matches how the API scopes employees).
+ * Department picker scoped to one company — stores department id (required for employee portal).
  */
-export function StaffDepartmentSelect({ id, companyId, value, onChange, className, disabled, ...rest }: Props) {
+export function StaffDepartmentSelect({
+  id,
+  companyId,
+  departmentId,
+  legacyDepartmentName,
+  onChange,
+  className,
+  disabled,
+  ...rest
+}: Props) {
   const q = useQuery({
     queryKey: ['dms', 'departments', companyId ?? ''],
     queryFn: async () => (await dmsConfigService.departments({ company_id: companyId! })).data,
@@ -25,14 +37,11 @@ export function StaffDepartmentSelect({ id, companyId, value, onChange, classNam
   });
 
   const items = (q.data?.items ?? []).filter((d) => d.is_active !== false);
-  const names = [...new Set(items.map((d) => d.name.trim()).filter(Boolean))].sort((a, b) =>
-    a.localeCompare(b, undefined, { sensitivity: 'base' }),
-  );
+  const sorted = [...items].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
 
-  const vTrim = value.trim();
-  const matchName = vTrim ? names.find((n) => n.toLowerCase() === vTrim.toLowerCase()) : '';
-  const legacy = Boolean(vTrim && !matchName);
-  const selectValue = legacy ? vTrim : matchName || '';
+  const legacy = legacyDepartmentName?.trim() ?? '';
+  const legacyKnown = legacy ? sorted.some((d) => d.id === departmentId || d.name.toLowerCase() === legacy.toLowerCase()) : true;
+  const showLegacy = Boolean(legacy && !departmentId && !legacyKnown);
 
   const busy = Boolean(companyId?.trim()) && q.isLoading;
   const canPick = Boolean(companyId?.trim()) && !busy;
@@ -41,21 +50,25 @@ export function StaffDepartmentSelect({ id, companyId, value, onChange, classNam
     <div className="relative">
       <select
         id={id}
-        value={selectValue}
-        onChange={(e) => onChange(e.target.value)}
+        value={departmentId}
+        onChange={(e) => {
+          const nextId = e.target.value;
+          const row = sorted.find((d) => d.id === nextId);
+          onChange(nextId, row?.name ?? '');
+        }}
         disabled={disabled || !canPick}
         className={cn(className, !companyId?.trim() && 'cursor-not-allowed opacity-60')}
         aria-invalid={rest['aria-invalid']}
       >
-        <option value="">{companyId?.trim() ? 'No department' : 'Select an organization first'}</option>
-        {legacy ? (
-          <option value={vTrim}>
-            {vTrim} (not in directory — choose below to replace, or keep)
+        <option value="">{companyId?.trim() ? 'Select department…' : 'Select an organization first'}</option>
+        {showLegacy ? (
+          <option value="" disabled>
+            {legacy} (assign a department below)
           </option>
         ) : null}
-        {names.map((name) => (
-          <option key={name} value={name}>
-            {name}
+        {sorted.map((d) => (
+          <option key={d.id} value={d.id}>
+            {d.name}
           </option>
         ))}
       </select>

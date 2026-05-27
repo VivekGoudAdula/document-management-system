@@ -3,26 +3,29 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { dmsConfigService, type DepartmentRow } from '../../services/dmsConfigService';
-import { companyService } from '../../services/companyService';
 import { extractApiError } from '../../lib/axios';
 import { cn } from '../../lib/utils';
 import { FormRow, dmsAdminControlClass } from '../forms/AdminFormFields';
+import TableRowActions from '../common/TableRowActions';
+import { useAuthStore } from '../../store/authStore';
 
 export default function AdminDepartmentsPage() {
   const qc = useQueryClient();
-  const [companyId, setCompanyId] = useState('');
+  const companyId = useAuthStore((s) => s.user?.company_id?.trim() ?? '');
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [editRow, setEditRow] = useState<DepartmentRow | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editDesc, setEditDesc] = useState('');
 
-  const companiesQ = useQuery({ queryKey: ['companies'], queryFn: () => companyService.list() });
   const listQ = useQuery({
     queryKey: ['dms', 'departments', companyId],
-    queryFn: async () => (await dmsConfigService.departments({ company_id: companyId || undefined })).data,
+    queryFn: async () => (await dmsConfigService.departments({ company_id: companyId })).data,
     enabled: Boolean(companyId),
   });
 
   const createM = useMutation({
-    mutationFn: () => dmsConfigService.createDepartment({ company_id: companyId, name, description }),
+    mutationFn: () => dmsConfigService.createDepartment({ name, description }),
     onSuccess: async () => {
       toast.success('Department created');
       setName('');
@@ -32,116 +35,181 @@ export default function AdminDepartmentsPage() {
     onError: (e) => toast.error(extractApiError(e, 'Failed')),
   });
 
-  const toggleM = useMutation({
-    mutationFn: (row: DepartmentRow) => dmsConfigService.updateDepartment(row.id, { is_active: !row.is_active }),
+  const updateM = useMutation({
+    mutationFn: () =>
+      dmsConfigService.updateDepartment(editRow!.id, {
+        name: editName.trim(),
+        description: editDesc.trim(),
+      }),
     onSuccess: async () => {
+      toast.success('Department updated');
+      setEditRow(null);
       await qc.invalidateQueries({ queryKey: ['dms', 'departments'] });
     },
     onError: (e) => toast.error(extractApiError(e, 'Update failed')),
   });
 
+  const deactivateM = useMutation({
+    mutationFn: (row: DepartmentRow) => dmsConfigService.updateDepartment(row.id, { is_active: false }),
+    onSuccess: async () => {
+      toast.success('Department deactivated');
+      await qc.invalidateQueries({ queryKey: ['dms', 'departments'] });
+    },
+    onError: (e) => toast.error(extractApiError(e, 'Update failed')),
+  });
+
+  const rows = listQ.data?.items ?? [];
+
   return (
     <div className="space-y-8 p-8">
       <div>
         <h2 className="text-2xl font-semibold tracking-tight text-ultrion-text-primary">Departments</h2>
-        <p className="mt-1 text-sm text-ultrion-text-secondary">Create and manage departments for each organization.</p>
+        <p className="mt-1 text-sm text-ultrion-text-secondary">Create and manage departments for your organization.</p>
       </div>
 
-      <div className="enterprise-card p-6 md:p-8">
-        <div className="mb-6 border-b border-ultrion-border pb-4">
-          <p className="text-[10px] font-bold uppercase tracking-[0.12em] text-ultrion-text-muted">Configuration</p>
-          <p className="mt-1 text-sm font-semibold text-ultrion-text-primary">New department</p>
+      {!companyId ? (
+        <div className="enterprise-card p-8 text-center text-sm text-ultrion-text-muted">
+          Your account is not linked to a company. Contact a platform administrator.
         </div>
-
-        <div className="grid max-w-4xl gap-6 md:grid-cols-2">
-          <FormRow id="dept-company" label="Organization" required hint="Departments are scoped to one company.">
-            <div className="relative">
-              <select
-                id="dept-company"
-                className={cn(dmsAdminControlClass, 'appearance-none pr-10')}
-                value={companyId}
-                onChange={(e) => setCompanyId(e.target.value)}
-              >
-                <option value="">Select organization…</option>
-                {(companiesQ.data?.items ?? []).map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.company_name}
-                  </option>
-                ))}
-              </select>
-              <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-ultrion-text-muted">▾</span>
+      ) : (
+        <>
+          <div className="enterprise-card p-6 md:p-8">
+            <div className="mb-6 border-b border-ultrion-border pb-4">
+              <p className="text-[10px] font-bold uppercase tracking-[0.12em] text-ultrion-text-muted">Configuration</p>
+              <p className="mt-1 text-sm font-semibold text-ultrion-text-primary">New department</p>
             </div>
-          </FormRow>
 
-          <div className="hidden md:block" aria-hidden />
+            <div className="grid max-w-4xl gap-6 md:grid-cols-2">
+              <FormRow id="dept-name" label="Department name" required hint="Shown in filters and document routing.">
+                <input
+                  id="dept-name"
+                  className={dmsAdminControlClass}
+                  placeholder="e.g. Finance"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                />
+              </FormRow>
 
-          <FormRow id="dept-name" label="Department name" required hint="Shown in filters and document routing.">
-            <input
-              id="dept-name"
-              className={dmsAdminControlClass}
-              placeholder="e.g. Finance"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-            />
-          </FormRow>
+              <FormRow id="dept-desc" label="Description" hint="Optional — visible to admins only.">
+                <input
+                  id="dept-desc"
+                  className={dmsAdminControlClass}
+                  placeholder="Short label or notes"
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                />
+              </FormRow>
+            </div>
 
-          <FormRow id="dept-desc" label="Description" hint="Optional — visible to admins only.">
-            <input
-              id="dept-desc"
-              className={dmsAdminControlClass}
-              placeholder="Short label or notes"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-            />
-          </FormRow>
-        </div>
-
-        <div className="mt-8 flex flex-col-reverse gap-3 border-t border-ultrion-border pt-6 sm:flex-row sm:justify-end">
-          <button
-            type="button"
-            disabled={!companyId || !name.trim() || createM.isPending}
-            className="inline-flex items-center justify-center gap-2 rounded-xl border border-white/10 bg-ultrion-navy px-6 py-3 text-sm font-bold text-white shadow-sm transition-colors hover:bg-ultrion-navy/90 disabled:opacity-40"
-            onClick={() => createM.mutate()}
-          >
-            {createM.isPending ? <Loader2 className="size-4 animate-spin" aria-hidden /> : null}
-            Create department
-          </button>
-        </div>
-      </div>
-
-      <div className="enterprise-card overflow-hidden">
-        <div className="flex items-center justify-between border-b border-ultrion-border bg-ultrion-bg/40 px-6 py-3">
-          <span className="text-xs font-bold uppercase tracking-widest text-ultrion-text-muted">Directory</span>
-          {listQ.isLoading ? (
-            <span className="inline-flex items-center gap-1.5 text-xs text-ultrion-text-muted">
-              <Loader2 className="size-3.5 animate-spin" aria-hidden />
-              Loading
-            </span>
-          ) : null}
-        </div>
-        {listQ.isError ? (
-          <div className="px-6 py-8 text-center text-sm text-red-600">{extractApiError(listQ.error, 'Could not load departments.')}</div>
-        ) : (
-          (listQ.data?.items ?? []).map((d) => (
-            <div key={d.id} className="flex items-center justify-between gap-4 border-b border-ultrion-border px-6 py-4 last:border-b-0">
-              <div className="min-w-0">
-                <p className="font-semibold text-ultrion-text-primary">{d.name}</p>
-                <p className="mt-1 text-xs text-ultrion-text-muted">{d.description || '—'}</p>
-              </div>
+            <div className="mt-8 flex flex-col-reverse gap-3 border-t border-ultrion-border pt-6 sm:flex-row sm:justify-end">
               <button
                 type="button"
-                className="shrink-0 rounded-lg border border-ultrion-border bg-white px-3 py-2 text-xs font-bold uppercase tracking-wider text-ultrion-text-muted transition-colors hover:border-ultrion-accent/30 hover:text-ultrion-text-primary"
-                onClick={() => toggleM.mutate(d)}
+                disabled={!name.trim() || createM.isPending}
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-white/10 bg-ultrion-navy px-6 py-3 text-sm font-bold text-white shadow-sm transition-colors hover:bg-ultrion-navy/90 disabled:opacity-40"
+                onClick={() => createM.mutate()}
               >
-                {d.is_active ? 'Disable' : 'Enable'}
+                {createM.isPending ? <Loader2 className="size-4 animate-spin" aria-hidden /> : null}
+                Create department
               </button>
             </div>
-          ))
-        )}
-        {companyId && !listQ.isLoading && !listQ.isError && (listQ.data?.items ?? []).length === 0 ? (
-          <div className="p-8 text-center text-sm text-ultrion-text-muted">No departments yet.</div>
-        ) : null}
-      </div>
+          </div>
+
+          <div className="enterprise-card overflow-hidden">
+            <div className="flex items-center justify-between border-b border-ultrion-border bg-ultrion-bg/40 px-6 py-3">
+              <span className="text-xs font-bold uppercase tracking-widest text-ultrion-text-muted">Directory</span>
+              {listQ.isLoading ? (
+                <span className="inline-flex items-center gap-1.5 text-xs text-ultrion-text-muted">
+                  <Loader2 className="size-3.5 animate-spin" aria-hidden />
+                  Loading
+                </span>
+              ) : null}
+            </div>
+            {listQ.isError ? (
+              <div className="px-6 py-8 text-center text-sm text-red-600">
+                {extractApiError(listQ.error, 'Could not load departments.')}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[640px] border-collapse text-sm">
+                  <thead>
+                    <tr className="bg-ultrion-bg/50 border-b border-ultrion-border">
+                      <th className="table-header">Name</th>
+                      <th className="table-header">Description</th>
+                      <th className="table-header">Status</th>
+                      <th className="table-header text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((d) => (
+                      <tr key={d.id} className="border-b border-ultrion-border hover:bg-ultrion-accent/[0.02]">
+                        <td className="table-cell font-semibold">{d.name}</td>
+                        <td className="table-cell text-ultrion-text-secondary">{d.description || '—'}</td>
+                        <td className="table-cell">
+                          <span
+                            className={cn(
+                              'text-[10px] font-bold uppercase px-2 py-1 rounded-md border',
+                              d.is_active
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                : 'border-ultrion-border bg-ultrion-bg text-ultrion-text-muted',
+                            )}
+                          >
+                            {d.is_active ? 'Active' : 'Inactive'}
+                          </span>
+                        </td>
+                        <td className="table-cell text-right">
+                          <TableRowActions
+                            onEdit={() => {
+                              setEditRow(d);
+                              setEditName(d.name);
+                              setEditDesc(d.description || '');
+                            }}
+                            onDelete={() => {
+                              if (!window.confirm(`Deactivate department "${d.name}"?`)) return;
+                              deactivateM.mutate(d);
+                            }}
+                            deleteLabel="Deactivate"
+                            disableDelete={!d.is_active}
+                          />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {!listQ.isLoading && !listQ.isError && rows.length === 0 ? (
+              <div className="p-8 text-center text-sm text-ultrion-text-muted">No departments yet.</div>
+            ) : null}
+          </div>
+        </>
+      )}
+
+      {editRow && (
+        <div className="fixed inset-0 z-[80] bg-ultrion-navy/50 flex items-center justify-center p-6">
+          <div className="bg-white w-full max-w-md rounded-2xl border border-ultrion-border shadow-xl p-6 space-y-4">
+            <h3 className="text-sm font-bold">Edit department</h3>
+            <FormRow id="edit-dept-name" label="Name" required>
+              <input id="edit-dept-name" className={dmsAdminControlClass} value={editName} onChange={(e) => setEditName(e.target.value)} />
+            </FormRow>
+            <FormRow id="edit-dept-desc" label="Description">
+              <input id="edit-dept-desc" className={dmsAdminControlClass} value={editDesc} onChange={(e) => setEditDesc(e.target.value)} />
+            </FormRow>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" className="text-xs font-bold text-ultrion-text-muted" onClick={() => setEditRow(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={updateM.isPending || !editName.trim()}
+                onClick={() => updateM.mutate()}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-ultrion-navy text-white disabled:opacity-50"
+              >
+                Save
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

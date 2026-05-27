@@ -25,6 +25,7 @@ import { adminService } from '../../services/adminService';
 import { companyService } from '../../services/companyService';
 import { extractApiError } from '../../lib/axios';
 import { cn } from '../../lib/utils';
+import TableRowActions from '../common/TableRowActions';
 
 function fmt(ts: string | null | undefined) {
   if (!ts) return '—';
@@ -76,8 +77,8 @@ export default function AdminWorkflowsPage() {
   }, [approversQ.data]);
 
   const templatesQ = useQuery({
-    queryKey: ['workflows', 'templates'],
-    queryFn: () => workflowService.getTemplates(false),
+    queryKey: ['workflows', 'templates', 'dms'],
+    queryFn: () => workflowService.getTemplates(false, true),
     enabled: templatesModalOpen,
   });
 
@@ -203,8 +204,8 @@ export default function AdminWorkflowsPage() {
     <div className="mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8 py-6 space-y-6">
       <header className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between lg:gap-8">
         <div className="min-w-0 space-y-1">
-          <h2 className="text-2xl font-semibold tracking-tight text-ultrion-text-primary">Workflow operations</h2>
-          <p className="text-sm text-ultrion-text-secondary">Live instances, approvals, and SLAs.</p>
+          <h2 className="text-2xl font-semibold tracking-tight text-ultrion-text-primary">Document workflow operations</h2>
+          <p className="text-sm text-ultrion-text-secondary">Live approval instances, document pipelines, and SLAs.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
@@ -221,7 +222,7 @@ export default function AdminWorkflowsPage() {
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-ultrion-border bg-white text-sm font-bold text-ultrion-text-primary hover:border-ultrion-accent transition-colors"
           >
             <FileStack size={18} />
-            Templates
+            Document templates
           </button>
         </div>
       </header>
@@ -322,14 +323,17 @@ export default function AdminWorkflowsPage() {
                     <td className="table-cell text-xs text-ultrion-text-secondary">{fmt(row.instance.started_at)}</td>
                     <td className="table-cell text-xs text-ultrion-text-secondary">{fmt(row.last_activity)}</td>
                     <td className="table-cell text-right">
-                      <button
-                        type="button"
-                        onClick={() => setDetailRow(row)}
-                        className="text-xs font-bold text-ultrion-accent hover:underline inline-flex items-center gap-1"
-                      >
-                        View
-                        <ChevronRight size={14} />
-                      </button>
+                      <TableRowActions
+                        editLabel="View"
+                        onEdit={() => setDetailRow(row)}
+                        onDelete={() => {
+                          if (row.instance.status === 'completed' || row.instance.status === 'cancelled') return;
+                          if (!window.confirm('Cancel this workflow instance?')) return;
+                          cancelM.mutate(row.instance.id);
+                        }}
+                        deleteLabel="Cancel"
+                        disableDelete={row.instance.status === 'completed' || row.instance.status === 'cancelled'}
+                      />
                     </td>
                   </tr>
                 ))}
@@ -584,8 +588,8 @@ export default function AdminWorkflowsPage() {
           >
             <div className="px-5 py-4 border-b border-ultrion-border flex items-center justify-between gap-4 shrink-0">
               <div>
-                <h3 className="text-lg font-semibold text-ultrion-text-primary">Saved templates</h3>
-                <p className="text-xs text-ultrion-text-muted mt-0.5">Only one template can be active for procurement.</p>
+                <h3 className="text-lg font-semibold text-ultrion-text-primary">Document workflow templates</h3>
+                <p className="text-xs text-ultrion-text-muted mt-0.5">Bound to document types — configure new pipelines under Document types.</p>
               </div>
               <button
                 type="button"
@@ -607,9 +611,10 @@ export default function AdminWorkflowsPage() {
                   <table className="w-full border-collapse min-w-[640px]">
                     <thead>
                       <tr className="bg-ultrion-bg/50">
-                        <th className="table-header">Name</th>
+                        <th className="table-header">Workflow</th>
+                        <th className="table-header">Document type</th>
                         <th className="table-header">Levels</th>
-                        <th className="table-header">Status</th>
+                        <th className="table-header">Active</th>
                         <th className="table-header text-right">Actions</th>
                       </tr>
                     </thead>
@@ -617,13 +622,16 @@ export default function AdminWorkflowsPage() {
                       {(templatesQ.data?.items ?? []).map((t: WorkflowTemplate) => (
                         <tr key={t.id} className="border-b border-ultrion-border last:border-0">
                           <td className="table-cell align-top">
-                            <div className="font-semibold text-sm">{t.name}</div>
+                            <div className="font-semibold text-sm">{t.workflow_name || t.name}</div>
                             <div className="text-xs text-ultrion-text-muted line-clamp-2">{t.description || '—'}</div>
+                          </td>
+                          <td className="table-cell text-xs text-ultrion-text-muted align-top">
+                            {t.document_type_id ? `…${t.document_type_id.slice(-6)}` : '—'}
                           </td>
                           <td className="table-cell text-xs text-ultrion-text-secondary align-top">
                             <ol className="list-decimal pl-4 space-y-0.5">
-                              {(t.stages ?? []).map((st) => (
-                                <li key={st.stage_order}>
+                              {((t.levels?.length ? t.levels : t.stages) ?? []).map((st, i) => (
+                                <li key={'level_order' in st ? st.level_order : (st as { stage_order?: number }).stage_order ?? i}>
                                   {(st as { assignee_name?: string }).assignee_name ? (
                                     <>
                                       {st.stage_name}
@@ -654,16 +662,15 @@ export default function AdminWorkflowsPage() {
                             )}
                           </td>
                           <td className="table-cell text-right align-top">
-                            {!t.is_active && (
-                              <button
-                                type="button"
-                                disabled={activateTplM.isPending}
-                                onClick={() => activateTplM.mutate(t.id)}
-                                className="text-xs font-bold text-ultrion-accent hover:underline disabled:opacity-40"
-                              >
-                                Set active
-                              </button>
-                            )}
+                            <TableRowActions
+                              editLabel={t.is_active ? 'Active' : 'Activate'}
+                              onEdit={() => {
+                                if (!t.is_active) activateTplM.mutate(t.id);
+                              }}
+                              onDelete={() => {}}
+                              hideDelete
+                              disableEdit={t.is_active || activateTplM.isPending}
+                            />
                           </td>
                         </tr>
                       ))}

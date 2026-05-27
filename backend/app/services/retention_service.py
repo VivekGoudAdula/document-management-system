@@ -21,6 +21,7 @@ from app.models.retention_model import (
 )
 from app.schemas.retention_schema import RetentionPolicyCreateRequest, RetentionPolicyUpdateRequest
 from app.services.audit_logger import create_audit_log
+from app.services.audit_service import AuditService
 
 
 def _oid(value: str, *, label: str = "id") -> ObjectId:
@@ -236,6 +237,15 @@ class RetentionService:
                 transaction_id=None,
                 user=actor,
                 metadata={"archived_count": archived_count, "policy_name": pol.get("policy_name")},
+            )
+            await AuditService.log_event(
+                self.db,
+                event_type="document_retention_applied",
+                performed_by=actor,
+                entity_type="retention_policy",
+                entity_id=str(pol["_id"]),
+                metadata={"archived_count": archived_count, "policy_name": pol.get("policy_name")},
+                message="Retention policy applied to documents",
             )
         return {"archived_count": archived_count, "skipped_legal_hold": skipped_legal_hold, "skipped_policy": skipped_policy, "errors": errors}
 

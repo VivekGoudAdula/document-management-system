@@ -14,7 +14,12 @@ import { useAuthStore } from './store/authStore';
 import { useAuthBootstrap } from './hooks/useAuth';
 import { defaultHomeForRole } from './lib/roles';
 import AdminPortalLayout from './components/portals/AdminPortalLayout';
+import SuperAdminPortalLayout from './components/portals/SuperAdminPortalLayout';
 import EmployeePortalLayout from './components/portals/EmployeePortalLayout';
+import SuperAdminDashboard from './components/super-admin/SuperAdminDashboard';
+import SuperAdminOrganizationsPage from './components/super-admin/SuperAdminOrganizationsPage';
+import SuperAdminCompanyAdminsPage from './components/super-admin/SuperAdminCompanyAdminsPage';
+import SuperAdminPlatformAnalyticsPage from './components/super-admin/SuperAdminPlatformAnalyticsPage';
 import AdminDashboard from './components/admin/AdminDashboard';
 import AdminCompaniesPage from './components/admin/AdminCompaniesPage';
 import AdminUsersPage from './components/admin/AdminUsersPage';
@@ -24,7 +29,6 @@ import AdminWorkflowsPage from './components/admin/AdminWorkflowsPage';
 import EmployeeDashboard from './components/employee/EmployeeDashboard';
 import EmployeeTasksPage from './components/employee/EmployeeTasksPage';
 import EmployeeProfilePage from './components/employee/EmployeeProfilePage';
-import EmployeeAiSearchPage from './components/employee/EmployeeAiSearchPage';
 import ProcurementPage from './components/procurement/ProcurementPage';
 import RequireAuth from './components/RequireAuth';
 
@@ -95,6 +99,16 @@ export default function App() {
         <Route path="/procurement" element={<LegacyProcurementPathRedirect />} />
         <Route path="/procurement/:procId" element={<LegacyProcurementPathRedirect />} />
 
+        <Route path="/super-admin" element={<SuperAdminPortalLayout />}>
+          <Route index element={<Navigate to="dashboard" replace />} />
+          <Route path="dashboard" element={<SuperAdminDashboard />} />
+          <Route path="organizations" element={<SuperAdminOrganizationsPage />} />
+          <Route path="company-admins" element={<SuperAdminCompanyAdminsPage />} />
+          <Route path="platform-analytics" element={<SuperAdminPlatformAnalyticsPage />} />
+          <Route path="monitoring" element={<SuperAdminDashboard />} />
+          <Route path="settings" element={<AdminSettingsPage />} />
+        </Route>
+
         <Route path="/admin" element={<AdminPortalLayout />}>
           <Route index element={<Navigate to="dashboard" replace />} />
           <Route path="dashboard" element={<AdminDashboard />} />
@@ -106,7 +120,6 @@ export default function App() {
           <Route path="procurement" element={<AdminProcurementPage />} />
           <Route path="procurement/:procId" element={<AdminProcurementPage />} />
           <Route path="users" element={<AdminUsersPage />} />
-          <Route path="companies" element={<AdminCompaniesPage />} />
           <Route path="workflows" element={<AdminWorkflowsPage />} />
           <Route path="audit" element={<AdminAuditPage />} />
           <Route path="analytics" element={<AdminAnalyticsPage />} />
@@ -119,9 +132,11 @@ export default function App() {
           <Route path="dashboard" element={<EmployeeDashboard />} />
           <Route path="documents" element={<DocumentsPage />} />
           <Route path="documents/:docId" element={<DocumentsPage />} />
+          <Route path="categories/:categoryId" element={<DocumentsPage />} />
+          <Route path="categories/:categoryId/:docId" element={<DocumentsPage />} />
+          <Route path="ai-search" element={<Navigate to="/employee/dashboard" replace />} />
           <Route path="procurement" element={<ProcurementPage />} />
           <Route path="procurement/:procId" element={<ProcurementPage />} />
-          <Route path="ai-search" element={<EmployeeAiSearchPage />} />
           <Route path="tasks" element={<EmployeeTasksPage />} />
           <Route path="profile" element={<EmployeeProfilePage />} />
         </Route>

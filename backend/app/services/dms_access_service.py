@@ -26,9 +26,16 @@ class DmsAccessService:
         department_id: ObjectId,
         permission: str,
     ) -> bool:
-        role = (user.get("role") or "employee").lower()
-        if role == "admin":
+        from app.models.user_model import EnterpriseRole, normalize_role
+
+        role = normalize_role(user.get("role"))
+        if role in (EnterpriseRole.SUPER_ADMIN.value, EnterpriseRole.COMPANY_ADMIN.value):
             return True
+        from app.services.access_control_service import AccessControlService
+
+        if role in (EnterpriseRole.DEPARTMENT_POC.value, EnterpriseRole.EMPLOYEE.value):
+            if not AccessControlService.can_access_department(user, department_id):
+                return False
 
         uid_company = user.get("company_id")
         if uid_company is None:
@@ -63,6 +70,6 @@ class DmsAccessService:
             if perms.get(permission):
                 return True
 
-        if permission == "view" and user_dept_name and doc_dept_name:
-            return user_dept_name == doc_dept_name
+        if permission == "view":
+            return AccessControlService.can_access_department(user, department_id)
         return False

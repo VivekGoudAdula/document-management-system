@@ -1,5 +1,4 @@
 import React from 'react';
-import { Hash } from 'lucide-react';
 import type { MetadataFieldRow } from '../../services/dmsConfigService';
 import { FormRow } from '../forms/AdminFormFields';
 import { cn } from '../../lib/utils';
@@ -22,17 +21,7 @@ const controlClass =
 
 export default function DynamicMetadataForm({ schema, values, onChange, disabled }: DynamicMetadataFormProps) {
   if (!schema.length) {
-    return (
-      <div className="rounded-xl border border-dashed border-ultrion-border bg-ultrion-bg/40 px-4 py-5 text-center">
-        <div className="mx-auto mb-2 flex h-10 w-10 items-center justify-center rounded-xl border border-ultrion-border bg-white text-ultrion-text-muted">
-          <Hash size={18} aria-hidden />
-        </div>
-        <p className="text-sm font-medium text-ultrion-text-primary">No extra fields</p>
-        <p className="mt-1 text-xs leading-relaxed text-ultrion-text-muted">
-          This document type does not define additional metadata. You can still add a title and description above.
-        </p>
-      </div>
-    );
+    return null;
   }
 
   return (

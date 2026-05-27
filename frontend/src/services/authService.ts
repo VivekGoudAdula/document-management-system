@@ -6,6 +6,7 @@ export interface AuthUser {
   email: string;
   role: string;
   company_id?: string | null;
+  department_id?: string | null;
   department?: string;
   designation?: string;
   is_active?: boolean;
@@ -13,6 +14,10 @@ export interface AuthUser {
   updated_at?: string;
   last_login_at?: string | null;
   permissions?: string[];
+  access_scope?: 'department' | 'custom' | 'company';
+  allowed_department_ids?: string[];
+  can_view_all_company_documents?: boolean;
+  can_manage_all_company_documents?: boolean;
 }
 
 export interface LoginPayload {

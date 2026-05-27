@@ -22,13 +22,12 @@ import { useLogout } from '../../hooks/useAuth';
 
 const ITEMS = [
   { to: '/admin/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { to: '/admin/documents', label: 'Documents', icon: FileText },
   { to: '/admin/departments', label: 'Departments', icon: Network },
+  { to: '/admin/users', label: 'Users', icon: Users },
   { to: '/admin/categories', label: 'Categories', icon: FolderTree },
   { to: '/admin/document-types', label: 'Document types', icon: Tags },
-  { to: '/admin/users', label: 'Users', icon: Users },
-  { to: '/admin/companies', label: 'Organizations', icon: Building2 },
   { to: '/admin/workflows', label: 'Workflows', icon: Workflow },
+  { to: '/admin/documents', label: 'Documents', icon: FileText },
   { to: '/admin/audit', label: 'Audit trail', icon: Shield },
   { to: '/admin/retention', label: 'Retention policies', icon: Clock },
   { to: '/admin/analytics', label: 'Analytics', icon: BarChart3 },

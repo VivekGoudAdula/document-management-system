@@ -10,6 +10,7 @@ import type { CompanyRow } from '../../services/companyService';
 import { extractApiError } from '../../lib/axios';
 import { FormRow, formInputClass, STAFF_FIELD_HINTS } from '../forms/AdminFormFields';
 import { StaffDepartmentSelect } from './StaffDepartmentSelect';
+import TableRowActions from '../common/TableRowActions';
 
 /** Client-side email check; server still validates with EmailStr. */
 const SIMPLE_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -45,6 +46,7 @@ export default function CompanyStaffModal({ company, isOpen, onClose, isSuperAdm
     role: 'employee',
     company_id: '',
     department: '',
+    department_id: '',
     designation: '',
   });
 
@@ -102,6 +104,7 @@ export default function CompanyStaffModal({ company, isOpen, onClose, isSuperAdm
         role: 'employee',
         company_id: company!.id,
         department: '',
+        department_id: '',
         designation: '',
       });
       await qc.invalidateQueries({ queryKey: ['admin', 'users'] });
@@ -290,40 +293,20 @@ export default function CompanyStaffModal({ company, isOpen, onClose, isSuperAdm
                       {u.last_login_at ? format(new Date(u.last_login_at), 'MMM d, yyyy HH:mm') : '—'}
                     </td>
                     <td className="table-cell text-right">
-                      <div className="inline-flex items-center gap-0.5">
-                        <button
-                          type="button"
-                          title="Edit"
-                          onClick={() => setEditUser(u)}
-                          className="p-2 rounded-lg text-ultrion-text-muted hover:text-ultrion-accent hover:bg-ultrion-accent/5"
-                        >
-                          <Pencil size={16} />
-                        </button>
+                      <div className="flex flex-col items-end gap-1">
+                        <TableRowActions
+                          onEdit={() => setEditUser(u)}
+                          onDelete={() => {
+                            if (window.confirm(`Remove ${u.email} from this company?`)) deleteM.mutate(u.id);
+                          }}
+                        />
                         <button
                           type="button"
                           title="Reset password"
                           onClick={() => setResetFor(u)}
-                          className="p-2 rounded-lg text-ultrion-text-muted hover:text-ultrion-accent hover:bg-ultrion-accent/5"
+                          className="text-[10px] font-bold text-ultrion-accent hover:underline"
                         >
-                          <KeyRound size={16} />
-                        </button>
-                        <button
-                          type="button"
-                          title="Toggle status"
-                          onClick={() => toggleM.mutate(u.id)}
-                          className="p-2 rounded-lg text-ultrion-text-muted hover:text-amber-700 hover:bg-amber-50"
-                        >
-                          <Ban size={16} />
-                        </button>
-                        <button
-                          type="button"
-                          title="Remove"
-                          onClick={() => {
-                            if (confirm(`Remove ${u.email} from directory?`)) deleteM.mutate(u.id);
-                          }}
-                          className="p-2 rounded-lg text-ultrion-text-muted hover:text-red-600 hover:bg-red-50"
-                        >
-                          <Trash2 size={16} />
+                          Reset password
                         </button>
                       </div>
                     </td>
@@ -441,8 +424,16 @@ export default function CompanyStaffModal({ company, isOpen, onClose, isSuperAdm
                 <StaffDepartmentSelect
                   id="staff-create-department"
                   companyId={company!.id}
-                  value={createForm.department}
-                  onChange={(v) => patchCreateField('department', v)}
+                  departmentId={createForm.department_id ?? ''}
+                  onChange={(id, name) => {
+                    setCreateForm((f) => ({ ...f, department_id: id, department: name }));
+                    setStaffCreateErrors((prev) => {
+                      if (!prev.department) return prev;
+                      const rest = { ...prev };
+                      delete rest.department;
+                      return rest;
+                    });
+                  }}
                   aria-invalid={!!staffCreateErrors.department}
                   className={formInputClass(staffCreateErrors.department)}
                 />
@@ -565,6 +556,7 @@ function EditStaffInline({
   const [full_name, setFullName] = useState(user.full_name);
   const [role, setRole] = useState(user.role);
   const [department, setDepartment] = useState(user.department ?? '');
+  const [departmentId, setDepartmentId] = useState(user.department_id ?? '');
   const [designation, setDesignation] = useState(user.designation ?? '');
   const [errors, setErrors] = useState<Partial<Record<'full_name' | 'role' | 'department' | 'designation', string>>>(
     {},
@@ -584,7 +576,13 @@ function EditStaffInline({
     if (des.length > 120) e.designation = 'Use at most 120 characters.';
     setErrors(e);
     if (Object.keys(e).length > 0) return;
-    onSave({ full_name: fn, role, department: dept, designation: des });
+    onSave({
+      full_name: fn,
+      role,
+      department: dept,
+      department_id: departmentId.trim() || undefined,
+      designation: des,
+    });
   }
 
   return (
@@ -658,9 +656,11 @@ function EditStaffInline({
             <StaffDepartmentSelect
               id="staff-edit-department"
               companyId={user.company_id}
-              value={department}
-              onChange={(v) => {
-                setDepartment(v);
+              departmentId={departmentId}
+              legacyDepartmentName={department}
+              onChange={(id, name) => {
+                setDepartmentId(id);
+                setDepartment(name);
                 setErrors((x) => {
                   if (!x.department) return x;
                   const rest = { ...x };

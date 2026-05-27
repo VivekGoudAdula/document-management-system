@@ -53,7 +53,6 @@ export function formInputClass(error?: string) {
 export const COMPANY_FIELD_HINTS = {
   company_name: 'Required. 1–200 characters after trim.',
   company_code: 'Required. 1–32 characters. Stored in uppercase (e.g. MPL).',
-  industry: 'Required. 1–120 characters (e.g. Manufacturing).',
 } as const;
 
 export const STAFF_FIELD_HINTS = {

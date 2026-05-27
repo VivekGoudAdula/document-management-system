@@ -30,18 +30,22 @@ async def login(request: Request, payload: LoginRequest):
 )
 async def logout(request: Request, current_user: dict = Depends(get_current_user)):
     from app.models.user_model import serialize_user
-    from app.services.audit_logger import create_audit_log
+    from app.services.audit_service import AuditService
 
     ip = request.client.host if request.client else None
     u = serialize_user(current_user)
-    await create_audit_log(
+    await AuditService.log_event(
         get_database(),
         event_type="user_logout",
+        performed_by=u,
+        company_id=u.get("company_id"),
+        department_id=u.get("department_id"),
         entity_type="user",
         entity_id=u["id"],
-        transaction_id=None,
-        user=u,
-        metadata={"ip_address": ip},
+        target_entity={"entity_type": "user", "entity_id": u["id"], "entity_name": u.get("full_name")},
+        message="User logged out",
+        client_ip=ip,
+        user_agent=request.headers.get("user-agent"),
     )
     return {"success": True, "message": "Logged out"}
 

@@ -4,7 +4,7 @@ export interface CompanyRow {
   id: string;
   company_name: string;
   company_code: string;
-  industry: string;
+  company_domain?: string;
   is_active: boolean;
   created_at?: string | null;
   updated_at?: string | null;
@@ -14,12 +14,11 @@ export interface CompanyRow {
 export interface CreateCompanyPayload {
   company_name: string;
   company_code: string;
-  industry: string;
 }
 
 export interface UpdateCompanyPayload {
   company_name?: string;
-  industry?: string;
+  company_domain?: string;
 }
 
 export const companyService = {

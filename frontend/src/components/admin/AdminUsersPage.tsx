@@ -1,13 +1,33 @@
 import React, { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { format } from 'date-fns';
-import { Loader2, Plus, Pencil, UserX, KeyRound, Search } from 'lucide-react';
+import { Loader2, Plus, KeyRound, Search } from 'lucide-react';
 import { toast } from 'sonner';
 import { adminService, type AdminUserRow } from '../../services/adminService';
-import { companyService } from '../../services/companyService';
 import { extractApiError } from '../../lib/axios';
+import { useAuthStore } from '../../store/authStore';
 import { cn } from '../../lib/utils';
 import { StaffDepartmentSelect } from './StaffDepartmentSelect';
+import { UserAccessControlFields, type UserAccessControlValue } from './UserAccessControlFields';
+import TableRowActions from '../common/TableRowActions';
+import { normalizeAccessScope } from '../../lib/accessControl';
+
+const defaultAccessControl = (): UserAccessControlValue => ({
+  access_scope: 'department',
+  allowed_department_ids: [],
+  can_view_all_company_documents: false,
+  can_manage_all_company_documents: false,
+});
+
+function accessFromUser(user?: AdminUserRow): UserAccessControlValue {
+  const scope = normalizeAccessScope(user);
+  return {
+    access_scope: scope,
+    allowed_department_ids: user?.allowed_department_ids ?? [],
+    can_view_all_company_documents: user?.can_view_all_company_documents ?? scope === 'company',
+    can_manage_all_company_documents: user?.can_manage_all_company_documents ?? false,
+  };
+}
 
 function safeFormat(iso: string) {
   try {
@@ -32,19 +52,21 @@ export default function AdminUsersPage() {
 
   const listQ = useQuery({
     queryKey: ['admin', 'users', debouncedSearch],
-    queryFn: () => adminService.listUsers({ search: debouncedSearch || undefined, role: 'employee' }),
+    queryFn: () => adminService.listUsers({ search: debouncedSearch || undefined }),
   });
 
-  const toggleM = useMutation({
-    mutationFn: (id: string) => adminService.toggleUserStatus(id),
+  const deleteM = useMutation({
+    mutationFn: (id: string) => adminService.deleteUser(id),
     onSuccess: () => {
-      toast.success('User status updated');
+      toast.success('User removed');
       qc.invalidateQueries({ queryKey: ['admin', 'users'] });
     },
-    onError: (e) => toast.error(extractApiError(e, 'Update failed')),
+    onError: (e) => toast.error(extractApiError(e, 'Delete failed')),
   });
 
-  const items = (listQ.data?.items ?? []).filter((u) => u.role === 'employee');
+  const items = (listQ.data?.items ?? []).filter(
+    (u) => u.role === 'employee' || u.role === 'department_poc',
+  );
 
   return (
     <div className="p-8 flex flex-col gap-8">
@@ -61,7 +83,7 @@ export default function AdminUsersPage() {
           className="inline-flex items-center justify-center gap-2 px-6 py-2.5 bg-ultrion-navy text-white rounded-xl text-sm font-bold shadow-sm hover:bg-ultrion-accent transition-colors shrink-0"
         >
           <Plus size={18} />
-          Create employee
+          Create user
         </button>
       </div>
 
@@ -138,33 +160,21 @@ export default function AdminUsersPage() {
                       {row.created_at ? safeFormat(row.created_at) : '—'}
                     </td>
                     <td className="table-cell text-right">
-                      <div className="flex justify-end gap-1">
-                        <button
-                          type="button"
-                          title="Edit"
-                          onClick={() => setEditUser(row)}
-                          className="p-2 rounded-lg text-ultrion-text-muted hover:text-ultrion-accent hover:bg-ultrion-accent/5"
-                        >
-                          <Pencil size={16} />
-                        </button>
-                        <button
-                          type="button"
-                          title="Deactivate / activate"
-                          onClick={() => {
-                            if (!window.confirm(`Toggle active status for ${row.email}?`)) return;
-                            toggleM.mutate(row.id);
+                      <div className="flex flex-col items-end gap-1">
+                        <TableRowActions
+                          onEdit={() => setEditUser(row)}
+                          onDelete={() => {
+                            if (!window.confirm(`Remove ${row.email} from the directory? This cannot be undone.`)) return;
+                            deleteM.mutate(row.id);
                           }}
-                          className="p-2 rounded-lg text-ultrion-text-muted hover:text-red-600 hover:bg-red-50"
-                        >
-                          <UserX size={16} />
-                        </button>
+                        />
                         <button
                           type="button"
                           title="Reset password"
                           onClick={() => setResetUser(row)}
-                          className="p-2 rounded-lg text-ultrion-text-muted hover:text-ultrion-accent hover:bg-ultrion-accent/5"
+                          className="text-[10px] font-bold text-ultrion-accent hover:underline"
                         >
-                          <KeyRound size={16} />
+                          Reset password
                         </button>
                       </div>
                     </td>
@@ -220,17 +230,20 @@ function CreateEmployeeModal({
   onClose: () => void;
   onCreated: () => void | Promise<void>;
 }) {
-  const [companyId, setCompanyId] = useState('');
+  const me = useAuthStore((s) => s.user);
+  const companyId = me?.company_id?.trim() ?? '';
   const [full_name, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [department, setDepartment] = useState('');
+  const [departmentId, setDepartmentId] = useState('');
+  const onDepartmentChange = (id: string, name: string) => {
+    setDepartmentId(id);
+    setDepartment(name);
+  };
+  const [userRole, setUserRole] = useState<'employee' | 'department_poc'>('employee');
   const [designation, setDesignation] = useState('');
-
-  const companiesQ = useQuery({
-    queryKey: ['companies'],
-    queryFn: () => companyService.list(),
-  });
+  const [accessControl, setAccessControl] = useState<UserAccessControlValue>(() => defaultAccessControl());
 
   const m = useMutation({
     mutationFn: () =>
@@ -238,10 +251,11 @@ function CreateEmployeeModal({
         full_name,
         email,
         password,
-        role: 'employee',
-        company_id: companyId.trim() || undefined,
+        role: userRole,
+        department_id: departmentId.trim() || undefined,
         department,
         designation,
+        ...accessControl,
       }),
     onSuccess: async () => {
       toast.success('Employee created');
@@ -260,25 +274,6 @@ function CreateEmployeeModal({
           </button>
         </div>
         <div className="p-6 space-y-4">
-          <div>
-            <label className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest">Organization</label>
-            <select
-              value={companyId}
-              onChange={(e) => {
-                setCompanyId(e.target.value);
-                setDepartment('');
-              }}
-              className="mt-2 w-full h-11 rounded-xl border border-ultrion-border bg-ultrion-bg px-3 text-sm outline-none focus:border-ultrion-accent"
-            >
-              <option value="">Select company…</option>
-              {(companiesQ.data?.items ?? []).map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.company_name}
-                </option>
-              ))}
-            </select>
-            <p className="mt-1 text-[11px] text-ultrion-text-muted">Required — department list comes from this company&apos;s DMS directory.</p>
-          </div>
           <div>
             <label className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest">Full name</label>
             <input
@@ -311,12 +306,12 @@ function CreateEmployeeModal({
               <StaffDepartmentSelect
                 id="create-employee-department"
                 companyId={companyId}
-                value={department}
-                onChange={setDepartment}
+                departmentId={departmentId}
+                onChange={onDepartmentChange}
                 className="w-full h-11 rounded-xl border border-ultrion-border bg-ultrion-bg px-3 text-sm outline-none focus:border-ultrion-accent"
               />
             </div>
-            <p className="mt-1 text-[11px] text-ultrion-text-muted">Optional. Only departments configured for the selected company.</p>
+            <p className="mt-1 text-[11px] text-ultrion-text-muted">Required for employees and department POCs.</p>
           </div>
           <div>
             <label className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest">Designation</label>
@@ -326,7 +321,24 @@ function CreateEmployeeModal({
               className="mt-2 w-full h-11 rounded-xl border border-ultrion-border bg-ultrion-bg px-3 text-sm outline-none focus:border-ultrion-accent"
             />
           </div>
-          <p className="text-[11px] text-ultrion-text-muted">Role is fixed to employee for new accounts.</p>
+          <div>
+            <label className="text-[10px] font-bold text-ultrion-text-muted uppercase tracking-widest">Role</label>
+            <select
+              value={userRole}
+              onChange={(e) => setUserRole(e.target.value as 'employee' | 'department_poc')}
+              className="mt-2 w-full h-11 rounded-xl border border-ultrion-border bg-ultrion-bg px-3 text-sm outline-none focus:border-ultrion-accent"
+            >
+              <option value="employee">Employee</option>
+              <option value="department_poc">Department POC</option>
+            </select>
+          </div>
+          {companyId ? (
+            <UserAccessControlFields
+              companyId={companyId}
+              value={accessControl}
+              onChange={setAccessControl}
+            />
+          ) : null}
         </div>
         <div className="px-6 py-4 border-t border-ultrion-border bg-ultrion-bg/40 flex justify-end gap-2">
           <button type="button" onClick={onClose} className="px-4 py-2 rounded-xl text-xs font-bold text-ultrion-text-muted">
@@ -334,7 +346,15 @@ function CreateEmployeeModal({
           </button>
           <button
             type="button"
-            disabled={m.isPending || !companyId.trim() || !full_name.trim() || !email.trim() || password.length < 8}
+            disabled={
+              m.isPending ||
+              !companyId.trim() ||
+              !full_name.trim() ||
+              !email.trim() ||
+              password.length < 8 ||
+              !departmentId.trim() ||
+              (accessControl.access_scope === 'custom' && accessControl.allowed_department_ids.length === 0)
+            }
             onClick={() => m.mutate()}
             className="px-5 py-2 rounded-xl text-xs font-bold bg-ultrion-navy text-white disabled:opacity-40"
           >
@@ -357,10 +377,19 @@ function EditEmployeeModal({
 }) {
   const [full_name, setFullName] = useState(user.full_name);
   const [department, setDepartment] = useState(user.department ?? '');
+  const [departmentId, setDepartmentId] = useState(user.department_id ?? '');
   const [designation, setDesignation] = useState(user.designation ?? '');
+  const [accessControl, setAccessControl] = useState<UserAccessControlValue>(() => accessFromUser(user));
 
   const m = useMutation({
-    mutationFn: () => adminService.updateUser(user.id, { full_name, department, designation }),
+    mutationFn: () =>
+      adminService.updateUser(user.id, {
+        full_name,
+        department,
+        department_id: departmentId.trim() || undefined,
+        designation,
+        ...accessControl,
+      }),
     onSuccess: async () => {
       toast.success('Employee updated');
       await onSaved();
@@ -397,8 +426,12 @@ function EditEmployeeModal({
                 <StaffDepartmentSelect
                   id="edit-employee-department"
                   companyId={user.company_id}
-                  value={department}
-                  onChange={setDepartment}
+                  departmentId={departmentId}
+                  legacyDepartmentName={department}
+                  onChange={(id, name) => {
+                    setDepartmentId(id);
+                    setDepartment(name);
+                  }}
                   className="w-full h-11 rounded-xl border border-ultrion-border bg-ultrion-bg px-3 text-sm outline-none focus:border-ultrion-accent"
                 />
               </div>
@@ -423,6 +456,13 @@ function EditEmployeeModal({
               className="mt-2 w-full h-11 rounded-xl border border-ultrion-border bg-ultrion-bg px-3 text-sm outline-none focus:border-ultrion-accent"
             />
           </div>
+          {user.company_id ? (
+            <UserAccessControlFields
+              companyId={user.company_id}
+              value={accessControl}
+              onChange={setAccessControl}
+            />
+          ) : null}
         </div>
         <div className="px-6 py-4 border-t border-ultrion-border bg-ultrion-bg/40 flex justify-end gap-2">
           <button type="button" onClick={onClose} className="px-4 py-2 rounded-xl text-xs font-bold text-ultrion-text-muted">
@@ -430,7 +470,10 @@ function EditEmployeeModal({
           </button>
           <button
             type="button"
-            disabled={m.isPending}
+            disabled={
+              m.isPending ||
+              (accessControl.access_scope === 'custom' && accessControl.allowed_department_ids.length === 0)
+            }
             onClick={() => m.mutate()}
             className="px-5 py-2 rounded-xl text-xs font-bold bg-ultrion-navy text-white disabled:opacity-40"
           >
